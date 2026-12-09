@@ -7,8 +7,6 @@
 !/apikey/.gitkeep
 /input/*
 !/input/.gitkeep
-/sound_effects/*
-!/sound_effects/.gitkeep
 /processing/*
 !/processing/.gitkeep
 /output/*
