@@ -17,7 +17,7 @@ HTML অ্যানিমেশন থেকে অডিওসহ উল্ল
 
 ## চালানো
 
-Windows-এ Chrome, FFmpeg এবং Python 3.11 দরকার। `Start Bot.bat` পাশের `Custom-Harness`-এর Python environment দিয়ে আলাদা `.venv` বানায়; Playwright দিয়ে আগে থেকে থাকা Chrome নিয়ন্ত্রণ করে। এই মেশিনে FFmpeg PATH-এ না থাকলে ইনস্টল করা h2video অ্যাপের সঙ্গে থাকা FFmpeg ব্যবহার করে।
+Windows 10/11-এ WinGet থাকলে শুধু `Start Bot.bat` চালালেই হবে। Python 3.11 বা FFmpeg না থাকলে batch file WinGet দিয়ে ইনস্টল করে। এরপর আলাদা `.venv`, Python packages এবং Playwright Chromium ইনস্টল করে রানার চালায়। পুরোনো `Custom-Harness`-এর Python পরিবেশ থাকলে সেটি শুধু নতুন `.venv` বানানোর base হিসেবে ব্যবহার হয়; পুরোনো environment-এ package যোগ হয় না।
 
 HTML ও MP3-এর নাম একই হলে basename মিলিয়ে জোড়া হয়। `input`-এ ঠিক একটি HTML ও একটি অডিও থাকলে নাম আলাদা হলেও সেগুলো এক জোড়া ধরা হয়। মূল ইনপুট সরানো হয় না।
 
@@ -27,4 +27,4 @@ HTML-এর নির্দিষ্ট cue সময় ও SFX ফাইলে
 
 ## 4K
 
-চূড়ান্ত MP4 9:16, 2160×3840, 30 fps। Chrome-এ capture source HTML-এর 720×1280 ক্যানভাসে হয় এবং FFmpeg-এ 4K-তে upscale হয়; এই পদ্ধতিতে মূল HTML-এর ক্যানভাস যতটা detail দেয়, তার বেশি detail তৈরি হয় না।
+চূড়ান্ত MP4 9:16, 2160×3840, 30 fps। Playwright Chromium-এ capture source HTML-এর 720×1280 ক্যানভাসে হয় এবং FFmpeg-এ 4K-তে upscale হয়; এই পদ্ধতিতে মূল HTML-এর ক্যানভাস যতটা detail দেয়, তার বেশি detail তৈরি হয় না।

@@ -111,7 +111,7 @@ def capture(html: Path, webm: Path, duration: float) -> None:
     viewport = {"width": width, "height": height, "device_scale_factor": 1}
     with sync_playwright() as p:
         logging.info("Starting Chrome for %s", html.name)
-        browser = p.chromium.launch(channel="chrome", headless=True, args=["--autoplay-policy=no-user-gesture-required"])
+        browser = p.chromium.launch(headless=True, args=["--autoplay-policy=no-user-gesture-required"])
         page = browser.new_page(viewport=viewport, accept_downloads=True)
         output_stream = webm.open("wb")
         def write_chunk(_source, encoded: str) -> None:
