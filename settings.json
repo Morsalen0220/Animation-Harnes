@@ -8,10 +8,10 @@
   "auto_meaningful_name": true,
   "min_title_words": 9,
   "target_lufs": -14.0,
-  "sidechain_ducking": false,
-  "max_sound_effects": 4,
-  "music_volume": 0.65,
-  "effect_volume": 0.38,
+  "sidechain_ducking": true,
+  "max_sound_effects": 5,
+  "music_volume": 0.55,
+  "effect_volume": 0.68,
   "music_fade_seconds": 1.2,
   "watch_interval_seconds": 3
 }

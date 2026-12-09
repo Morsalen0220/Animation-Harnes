@@ -60,10 +60,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_meaningful_name": True,
     "min_title_words": 9,
     "target_lufs": -14.0,
-    "sidechain_ducking": False,
-    "max_sound_effects": 4,
-    "music_volume": 0.65,
-    "effect_volume": 0.38,
+    "sidechain_ducking": True,
+    "max_sound_effects": 5,
+    "music_volume": 0.55,
+    "effect_volume": 0.68,
     "music_fade_seconds": 1.2,
     "watch_interval_seconds": 3,
 }
@@ -71,7 +71,7 @@ _LAST_VALID_SETTINGS: dict[str, Any] = dict(DEFAULT_SETTINGS)
 
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".ogg", ".aac"}
 MAX_SINGLE_SFX_SECONDS = 25.0
-REFERENCE_SFX_PEAK_DB = -12.0
+REFERENCE_SFX_PEAK_DB = -6.5
 AI_LISTEN_BATCH_SIZE = 15
 
 FAILED_INPUTS: dict[str, float] = {}
@@ -109,7 +109,7 @@ class SfxProfile:
 
     @property
     def calibration_db(self) -> float:
-        return max(-16.0, min(8.0, round(REFERENCE_SFX_PEAK_DB - self.max_db, 2)))
+        return max(-14.0, min(12.0, round(REFERENCE_SFX_PEAK_DB - self.max_db, 2)))
 
 
 @dataclass(frozen=True)
@@ -681,9 +681,8 @@ def _effective_max_sfx(duration: float, settings: dict[str, Any]) -> int:
     configured = max(0, int(settings["max_sound_effects"]))
     if configured == 0:
         return 0
-    # Keep SFX sparse and tasteful: ~3-4 on 15s, max 5 on 30s+
     if duration >= 25.0:
-        return min(6, max(configured, 5))
+        return min(7, max(configured, 6))
     return configured
 
 
@@ -707,13 +706,12 @@ def _build_director_ai_prompt(
             catalog_lines.append(f"{p.path.name} | dur={p.active_duration:.1f}s,pk={p.peak_offset:.2f}s")
     catalog_text = "\n".join(catalog_lines)
     max_words = max(min_words + 4, 13)
-    min_cues = min(max_effects, 2 if duration < 22.0 else 3)
+    min_cues = min(max_effects, 3 if duration < 22.0 else 5)
 
     return (
-        "You are a subtle, tasteful film sound designer for music-driven emotional animations.\n"
-        "IMPORTANT PHILOSOPHY: Background music is ALREADY playing and carries 85% of the emotion! "
-        "Sound effects must be SPARSE, GENTLE, SHORT, and SUBTLE — delicately felt in the background, NEVER loud, "
-        "crowded, jarring, or overpowering the song.\n\n"
+        "You are an expert film sound designer for music-driven short animations.\n"
+        "TARGET BALANCE (MEDIUM): Background music is playing, and sound effects must sit at a CLEAR, BALANCED MEDIUM LEVEL — "
+        "distinctly audible and crisp at every key visual moment so the viewer clearly feels them, without drowning out the song.\n\n"
         f"Analyze the HTML5 Canvas animation below (total duration = {duration:.2f} seconds) and return:\n"
         f"1) `video_title`: A meaningful, natural English story title containing AT LEAST {min_words} WORDS "
         f"({min_words} to {max_words} words, Title Case, plain words without punctuation or .mp4) capturing the "
@@ -721,29 +719,30 @@ def _build_director_ai_prompt(
         "   'True Strength Means Rising Above Every Cage That Tries To Hold You'\n"
         "   'True Love Always Needs Equal Effort From Both Partners Every Day'\n"
         f"   CRITICAL: `video_title` MUST have {min_words} or more separate words! No technical words (Stickman, 15s, 30s, Canvas, HTML).\n"
-        f"2) `cues`: Only {min_cues} to {max_effects} subtle, carefully spaced sound effects from AVAILABLE_SFX_CATALOG "
-        "at the MOST important visual turning points.\n\n"
-        "SUBTLE MUSIC-FIRST SOUND DESIGN RULES:\n"
-        "- LESS IS MORE: Pick ONLY 2 to 4 cues for a 15s video (or 3 to 5 cues for a 30s video). Leave plenty of breathing room "
-        "for the music! Space cues AT LEAST 2.5 seconds apart — NEVER stack two sounds close together.\n"
-        "- PREFER SOFT, CLEAN, ORGANIC SOUNDS over harsh explosions/drones:\n"
-        "  * NEVER pick long dark drones (like `brain damage.mp3`), loud ear-piercing explosions, alarms, screams, or harsh static.\n"
-        "  * Prefer gentle air whooshes, soft low thuds/impacts, subtle sparkles/chimes, brief gentle fire crackle, soft UI pops, or brief light typing.\n"
-        "- KEEP CLIPS BRIEF: No sound effect should play longer than 2.5 seconds! For loops/textures (fire crackle, typing), "
-        "set `clip_sec` between 1.2 and 2.4 seconds so it gently hints at the texture and fades away cleanly into the music.\n"
+        f"2) `cues`: Between {min_cues} and {max_effects} crisp, well-placed sound effects from AVAILABLE_SFX_CATALOG "
+        "covering all major visual actions across the video.\n\n"
+        "BALANCED MEDIUM SOUND DESIGN RULES:\n"
+        "- COVER KEY MOMENTS CLEANLY: Pick 4 to 5 cues for a 15s video (or 5 to 6 cues covering EVERY scene of a 30s video). "
+        "Space cues at least 1.5 seconds apart.\n"
+        "- PICK CLEAR, FITTING SOUNDS (NO LONG DRONES): Avoid 6-second continuous dark drones (like `brain damage.mp3`), "
+        "screams, or static. DO pick crisp cinematic impacts/thuds for slams/meteors, clean punchy whooshes/magic bursts for "
+        "shockwaves and soaring leaps, realistic fire crackle (`clip_sec`: 2.2 to 3.0) for fire scenes, clean UI pops for speech "
+        "bubbles, warm chimes/sparkles for hearts/reveals, and crisp typewriter typing (`clip_sec`: 2.2) for typewriter text.\n"
+        "- KEEP CLIPS FOCUSED: Cap `clip_sec` at 1.8 to 3.2 seconds for looping textures (typing, fire) so they make a clear "
+        "impression and fade out cleanly.\n"
         "- USE EXACT GLOBAL TIMESTAMPS (`EXACT_GLOBAL_SEC` / `SCENE_START + localT`): When a scene defines `localT = t - 12.0` "
         "and an event happens at `blastT = localT - 2.6`, `sec` MUST be `14.60` (`12.0 + 2.6`).\n"
-        f"- Every `sec` MUST satisfy 0.0 <= sec < {max(0.2, duration - 0.25):.2f}. Leading silence is already stripped.\n"
+        f"- Every `sec` MUST satisfy 0.0 <= sec < {max(0.2, duration - 0.20):.2f}. Leading silence is already stripped.\n"
         "- Copy `file` VERBATIM (only the filename before ` | `, including extension) from AVAILABLE_SFX_CATALOG.\n"
-        "- Set `sync_to_peak`: `true` for `whoosh` or `riser`/`swell` transitions so the gentle peak aligns with `sec`; `false` otherwise.\n"
-        "- Set `volume` (0.30 to 0.68): keep volumes GENTLE — 0.32-0.45 for typing/fire textures, 0.45-0.58 for soft pops/sparkles/whooshes, "
-        "and max 0.60-0.68 even for key impacts/shockwaves so they blend underneath the music.\n"
+        "- Set `sync_to_peak`: `true` for `whoosh` or `riser`/`swell` transitions so the peak aligns with `sec`; `false` otherwise.\n"
+        "- Set `volume` (0.55 to 0.85): MEDIUM-CLEAR levels — 0.55-0.65 for typing/fire loops, 0.65-0.75 for pops/chimes/whooshes, "
+        "and 0.78-0.85 for key impacts, shockwaves, and climax leaps.\n"
         "- Set `pan` (-0.20 to +0.20): subtle left/right stereo placement, or 0.0 for center.\n\n"
         "Return ONLY valid JSON:\n"
         "{\n"
         '  "video_title": "Minimum Nine Words Meaningful English Video Story Title Here Today",\n'
         '  "cues": [\n'
-        '    {"sec": 1.0, "file": "exact_name.mp3", "volume": 0.48, "clip_sec": null, "sync_to_peak": false, "pan": 0.0, "reason": "short note"}\n'
+        '    {"sec": 1.0, "file": "exact_name.mp3", "volume": 0.70, "clip_sec": null, "sync_to_peak": false, "pan": 0.0, "reason": "short note"}\n'
         "  ]\n"
         "}\n\n"
         f"AVAILABLE_SFX_CATALOG (listened acoustic profiles):\n{catalog_text}\n\n"
@@ -805,12 +804,12 @@ def _parse_director_ai_json(
             continue
 
         try:
-            ai_vol = max(0.18, min(0.70, float(item.get("volume", 0.48))))
+            ai_vol = max(0.48, min(0.88, float(item.get("volume", 0.68))))
         except (TypeError, ValueError):
-            ai_vol = 0.48
+            ai_vol = 0.68
 
-        # Enforce minimum 2.0s spacing between cues so SFX never crowd the music
-        if cues and abs(sec - cues[-1].cue_time) < 2.0:
+        # Keep clean 1.2s minimum spacing between cues so SFX stay distinct without crowding
+        if cues and abs(sec - cues[-1].cue_time) < 1.2:
             continue
 
         try:
@@ -1403,8 +1402,8 @@ def build_studio_audio_filtergraph(
         start_time = max(0.0, cue.cue_time - pre_roll)
 
         max_avail = max(0.05, duration - start_time)
-        # Cap any single SFX duration at 2.6s max so long textures never drone over the song
-        raw_desired = min(cue.clip_duration, 2.6) if cue.clip_duration else min(prof.active_duration, 2.6)
+        # Cap continuous loops at 3.4s max so textures are clearly heard without droning for 6+ seconds
+        raw_desired = min(cue.clip_duration, 3.4) if cue.clip_duration else min(prof.active_duration, 3.4)
         active_dur = max(0.05, min(raw_desired, max_avail))
 
         cal_linear = 10.0 ** (prof.calibration_db / 20.0)
@@ -1415,17 +1414,16 @@ def build_studio_audio_filtergraph(
             f"atrim=start={lead:.3f}:duration={active_dur:.3f}",
             "asetpts=PTS-STARTPTS",
         ]
-        # Clean sub-bass (<80 Hz) and harsh piercing highs (>11 kHz) so SFX sit softly inside the music
-        if prof.category == "impact":
-            chain.append("highpass=f=45,lowpass=f=9500")
-        else:
-            chain.append("highpass=f=85,lowpass=f=11000")
+        # Clean sub-bass rumble (<60 Hz) on non-impact effects while keeping full crisp high-end clarity
+        if prof.category != "impact":
+            chain.append("highpass=f=60")
 
-        # Gentle S-Curve (quarter-sine) ease-in & soft tail ease-out
-        ease_in = 0.080 if (prof.hit_type in ("swell", "loop") and active_dur > 0.30) else 0.015
+        # Crisp attack on instant hits (6ms), smooth 30ms S-Curve ease-in on swells/loops
+        ease_in = 0.030 if (prof.hit_type in ("swell", "loop") and active_dur > 0.25) else 0.006
         chain.append(f"afade=t=in:st=0:d={ease_in:.3f}:curve=qsin")
-        if active_dur > 0.25:
-            fo_dur = min(0.45, active_dur * 0.42)
+        is_trimmed_end = (cue.clip_duration is not None) or (active_dur < prof.active_duration - 0.05)
+        if is_trimmed_end and active_dur > 0.22:
+            fo_dur = min(0.28, active_dur / 3)
             chain.append(f"afade=t=out:st={max(0.0, active_dur - fo_dur):.3f}:d={fo_dur:.3f}:curve=qsin")
 
         # Subtle spatial stereo panning (-0.32 left .. +0.32 right)
@@ -1456,7 +1454,7 @@ def build_studio_audio_filtergraph(
     if use_ducking:
         filters.append("[sfx_bus]asplit=2[sfx_sc][sfx_mix]")
         filters.append(
-            "[m][sfx_sc]sidechaincompress=threshold=0.028:ratio=3.2:attack=12:release=260:makeup=1[m_duck]"
+            "[m][sfx_sc]sidechaincompress=threshold=0.045:ratio=1.8:attack=14:release=220:makeup=1[m_duck]"
         )
         mix_pair = "[m_duck][sfx_mix]"
     else:
