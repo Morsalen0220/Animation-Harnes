@@ -1,0 +1,15 @@
+# Animation Harness
+
+HTML ক্যানভাস অ্যানিমেশন ও MP3 থেকে 30 fps, 2160×3840 MP4 তৈরি করার Windows harness। পুরোনো `Custom-Harness`-এর reusable media utilities ব্যবহার করে; public clone-এর জন্য একই helper `legacy_support/`-এ রাখা আছে।
+
+## দ্রুত চালানো
+
+1. Chrome ও FFmpeg ইনস্টল রাখুন। Python 3.11 লাগবে।
+2. `Start Bot.bat` চালান।
+3. `input/`-এ একই নামের `.html` ও `.mp3` রাখুন।
+4. ভিডিও `output/`-এ তৈরি হবে। একটিমাত্র HTML ও একটি audio থাকলে নাম আলাদা হলেও জোড়া হিসেবে ধরা হয়।
+
+`sound_effects/`-এ cue-র সঙ্গে মেলা নামের SFX দিলে রানার সর্বোচ্চ ছয়টি বসায়। API key integration এখনো সক্রিয় নয়। বিস্তারিত নিয়ম [README_BN.md](README_BN.md)-এ।
+
+মূল HTML ও অডিও ইনপুটে থাকে; API key, input media, intermediate render এবং output `.gitignore`-এ বাদ।
+
