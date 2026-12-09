@@ -2,6 +2,7 @@
 /cache/
 /logs/*.log
 /logs/*.pid
+/logs/*.json
 /apikey/*
 !/apikey/.gitkeep
 /input/*

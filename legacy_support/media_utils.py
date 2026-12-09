@@ -345,10 +345,10 @@ def _is_pid_running(pid: int) -> bool:
     if os.name == "nt":
         try:
             res = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                 capture_output=True, text=True, timeout=5,
             )
-            return str(pid) in res.stdout
+            return f'"{pid}"' in res.stdout
         except Exception:
             return False
     try:
@@ -392,7 +392,7 @@ class SingleInstanceLock:
         if not self.acquire():
             raise RuntimeError(
                 f"Another instance is already running (lock file: {self.pid_file}). "
-                "Stop it first using STOP.bat or Ctrl+C."
+                "Stop it first using Stop Bot.bat or Ctrl+C."
             )
         return self
 
