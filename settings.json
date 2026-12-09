@@ -1,0 +1,12 @@
+{
+  "width": 2160,
+  "height": 3840,
+  "capture_width": 720,
+  "capture_height": 1280,
+  "fps": 30,
+  "max_sound_effects": 6,
+  "music_volume": 0.42,
+  "effect_volume": 0.8,
+  "music_fade_seconds": 1.2,
+  "watch_interval_seconds": 3
+}
