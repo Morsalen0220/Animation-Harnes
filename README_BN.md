@@ -17,7 +17,7 @@ HTML অ্যানিমেশন থেকে অডিওসহ উল্ল
 
 ## চালানো
 
-Windows 10/11-এ WinGet থাকলে শুধু `Start Bot.bat` চালালেই হবে। সিস্টেমে Python 3.10+ (যেমন Python 3.12) বা FFmpeg ইনস্টল করা থাকলে সেটিই ব্যবহার করবে, না থাকলে batch file WinGet দিয়ে ইনস্টল করে নেবে। এরপর আলাদা `.venv`, Python packages এবং Playwright Chromium ইনস্টল করে রানার চালায়। পুরোনো `Custom-Harness`-এর Python পরিবেশ থাকলে সেটি শুধু নতুন `.venv` বানানোর base হিসেবে ব্যবহার হয়; পুরোনো environment-এ package যোগ হয় না। চলমান বট বন্ধ করতে `Ctrl+C` অথবা `Stop Bot.bat` চালান।
+Windows 10/11-এ WinGet থাকলে শুধু `Start Bot.bat` চালালেই হবে। সিস্টেমে Python 3.11 (যেমন Python 3.11.9) বা FFmpeg ইনস্টল করা থাকলে সেটিই ব্যবহার করবে, না থাকলে batch file WinGet দিয়ে ইনস্টল করে নেবে। এরপর আলাদা `.venv`, Python packages এবং Playwright Chromium ইনস্টল করে রানার চালায়। পুরোনো `Custom-Harness`-এর Python পরিবেশ থাকলে সেটি শুধু নতুন `.venv` বানানোর base হিসেবে ব্যবহার হয়; পুরোনো environment-এ package যোগ হয় না। চলমান বট বন্ধ করতে `Ctrl+C` অথবা `Stop Bot.bat` চালান।
 
 HTML ও MP3-এর নাম একই হলে basename মিলিয়ে জোড়া হয়। `input`-এ ঠিক একটি HTML ও একটি অডিও থাকলে নাম আলাদা হলেও সেগুলো এক জোড়া ধরা হয়। মূল ইনপুট সরানো হয় না।
 

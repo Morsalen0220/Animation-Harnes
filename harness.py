@@ -1,3 +1,4 @@
+# d:\herness\Animation-Harness\Animation-Harnes-main\harness.py
 from __future__ import annotations
 
 import array
@@ -47,6 +48,7 @@ SETTINGS_PATH = ROOT / "settings.json"
 
 # Permanent database files (stored outside logs/ and without 'cache' in filename so PC cleaners never delete them)
 SFX_CATALOG_PATH = SFX / "sfx_catalog.json"
+SFX_PROBE_VERSION = 2
 MANIFEST_PATH = OUTPUT / ".rendered_manifest.json"
 LEGACY_MANIFEST_PATH = LOGS / "rendered_manifest.json"
 
@@ -79,11 +81,13 @@ _AI_PLAN_CACHE: dict[str, tuple[str, str, list[SfxCue]]] = {}
 
 GEMINI_LISTEN_MODELS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("gemini-flash-lite-latest", {}),
+    ("gemini-2.5-flash", {}),
     ("gemini-3-flash-preview", {"thinkingLevel": "MINIMAL"}),
 )
 
 GEMINI_MODELS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("gemini-3-flash-preview", {"thinkingLevel": "LOW"}),
+    ("gemini-2.5-flash", {}),
     ("gemini-flash-lite-latest", {}),
 )
 
@@ -96,6 +100,7 @@ class SfxProfile:
     mean_db: float
     lead_silence: float
     peak_offset: float = 0.0
+    single_hit_dur: float | None = None
     category: str = "general"
     hit_type: str = "instant"
     usable: bool = True
@@ -105,7 +110,10 @@ class SfxProfile:
 
     @property
     def active_duration(self) -> float:
-        return max(0.05, round(self.duration - self.lead_silence, 2))
+        raw_active = max(0.05, self.duration - self.lead_silence)
+        if self.single_hit_dur is not None and self.hit_type != "loop":
+            raw_active = min(raw_active, max(0.12, self.single_hit_dur))
+        return round(raw_active, 2)
 
     @property
     def calibration_db(self) -> float:
@@ -142,10 +150,55 @@ def setup() -> None:
     setup_rotating_logging(LOGS / "harness.log")
 
 
-def animation_duration(path: Path) -> float:
+def _probe_audio_duration(audio_path: Path | None) -> float | None:
+    if audio_path is None or not audio_path.is_file():
+        return None
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(audio_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        val = float((res.stdout or "").strip())
+        if 1.0 <= val <= 600.0:
+            return round(val, 3)
+    except Exception:
+        pass
+    return None
+
+
+def animation_duration(path: Path, music: Path | None = None) -> float:
     source = path.read_text(encoding="utf-8", errors="replace")
-    match = re.search(r"\bDURATION\s*=\s*(\d+(?:\.\d+)?)", source)
-    return max(1.0, float(match.group(1))) if match else 30.0
+    sec_patterns = (
+        r"\b(?:DURATION|TOTAL_DURATION|VIDEO_DURATION|DURATION_SEC|DURATION_SECONDS|LOOP_DURATION|TOTAL_SECONDS|TOTAL_TIME)\s*=\s*(\d+(?:\.\d+)?)",
+    )
+    for pat in sec_patterns:
+        match = re.search(pat, source)
+        if match:
+            val = float(match.group(1))
+            if val >= 500.0:
+                return max(1.0, round(val / 1000.0, 3))
+            return max(1.0, val)
+
+    ms_match = re.search(r"\b(?:DURATION_MS|TOTAL_MS|LOOP_MS|VIDEO_MS)\s*=\s*(\d+(?:\.\d+)?)", source)
+    if ms_match:
+        return max(1.0, round(float(ms_match.group(1)) / 1000.0, 3))
+
+    stem_match = re.search(r"(?:^|[_\-\s])(\d{1,3})s(?:[_\-\s]|$)", path.stem, flags=re.IGNORECASE)
+    if stem_match:
+        return max(1.0, float(stem_match.group(1)))
+
+    music_dur = _probe_audio_duration(music)
+    if music_dur is not None:
+        return max(1.0, music_dur)
+
+    return 30.0
 
 
 # ================= MANIFEST & >=9-WORD MEANINGFUL FILENAME HELPERS =================
@@ -177,12 +230,22 @@ def _fallback_meaningful_title(html: Path, source: str, min_words: int = 9) -> s
         if head:
             parts.append(head)
 
-    for txt in re.findall(r'fillText\(\s*["\']([^"\']{4,60})["\']', source):
-        clean_txt = " ".join(txt.split())
-        if clean_txt and clean_txt.casefold() not in " ".join(parts).casefold():
-            parts.append(clean_txt)
-        if len(" ".join(parts).split()) >= min_words:
-            break
+    caption_match = re.search(r"\bCAPTIONS\s*=\s*\[(.*?)\]", source, flags=re.DOTALL)
+    if caption_match:
+        for cap in re.findall(r'["\']([^"\']{6,80})["\']', caption_match.group(1)):
+            clean_cap = " ".join(cap.split())
+            if clean_cap and clean_cap.casefold() not in " ".join(parts).casefold():
+                parts.append(clean_cap)
+            if len(" ".join(parts).split()) >= min_words:
+                break
+
+    if len(" ".join(parts).split()) < min_words:
+        for txt in re.findall(r'fillText\(\s*["\']([^"\']{8,60})["\']', source):
+            clean_txt = " ".join(txt.split())
+            if clean_txt and clean_txt.casefold() not in " ".join(parts).casefold():
+                parts.append(clean_txt)
+            if len(" ".join(parts).split()) >= min_words:
+                break
 
     if not parts:
         stem = re.sub(r"\(\d+\)", " ", html.stem)
@@ -275,33 +338,75 @@ def _discover_api_keys() -> dict[str, list[str]]:
     if not APIKEY_DIR.is_dir():
         return found
 
+    claimed: set[str] = set()
     for file_path in sorted(APIKEY_DIR.iterdir(), key=lambda p: p.name.lower()):
         if not file_path.is_file() or file_path.name.startswith("."):
             continue
         try:
-            text = file_path.read_text(encoding="utf-8", errors="replace")
+            raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
-        for key in re.findall(r"AIza[0-9A-Za-z_-]{30,}", text):
+
+        active_lines = [
+            ln.strip()
+            for ln in raw_text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        text = "\n".join(active_lines)
+        if not text:
+            continue
+
+        for key in re.findall(r"AIza[0-9A-Za-z_-]{25,}", text):
             if key not in found["gemini"]:
                 found["gemini"].append(key)
+            claimed.add(key)
+        for key in re.findall(r"AQ\.[0-9A-Za-z._-]{25,}", text):
+            if key not in found["gemini"]:
+                found["gemini"].append(key)
+            claimed.add(key)
         for key in re.findall(r"xai-[0-9A-Za-z_-]{20,}", text):
             if key not in found["xai"]:
                 found["xai"].append(key)
+            claimed.add(key)
         for key in re.findall(r"gsk_[0-9A-Za-z_-]{20,}", text):
             if key not in found["groq"]:
                 found["groq"].append(key)
+            claimed.add(key)
         for key in re.findall(r"sk-or-[0-9A-Za-z_-]{20,}", text):
             if key not in found["openrouter"]:
                 found["openrouter"].append(key)
+            claimed.add(key)
         for key in re.findall(r"sk-(?!or-|ant-)[0-9A-Za-z_-]{20,}", text):
             if key not in found["openai"]:
                 found["openai"].append(key)
+            claimed.add(key)
+
+        # Fallback for any clean non-prefixed Google/Gemini key token (consistent with Custom-Harness)
+        for raw_tok in re.split(r"[,;\s]+", text):
+            tok = raw_tok.strip().strip("\"'")
+            if "=" in tok and not tok.startswith(("AIza", "AQ.")):
+                tok = tok.split("=", 1)[1].strip().strip("\"'")
+            if (
+                len(tok) >= 24
+                and tok not in claimed
+                and not tok.startswith(("sk-ant-", "http://", "https://"))
+                and re.fullmatch(r"[0-9A-Za-z._-]+", tok)
+            ):
+                if tok not in found["gemini"]:
+                    found["gemini"].append(tok)
+                claimed.add(tok)
+
     return found
 
 
 def _probe_single_sfx_pcm(path: Path) -> dict[str, Any]:
-    """Fast PCM 16kHz mono measurement of duration, peak dB, RMS dB, leading silence, and climax peak offset."""
+    """
+    Fast PCM 16kHz mono measurement of:
+      - duration, peak dB, RMS dB
+      - relative-dB leading silence (immune to -42dB YouTube/room background hiss)
+      - single-hit isolation (trims multi-variation SFX pack files before hit #2)
+      - climax peak offset within the active first hit
+    """
     sr = 16000
     win = 320  # 20ms window
     try:
@@ -317,7 +422,15 @@ def _probe_single_sfx_pcm(path: Path) -> dict[str, Any]:
         raw = res.stdout
         n_bytes = len(raw) - (len(raw) % 2)
         if n_bytes < 64:
-            return {"duration": 1.0, "max_db": -6.0, "mean_db": -18.0, "lead_silence": 0.0, "peak_offset": 0.0}
+            return {
+                "probe_ver": SFX_PROBE_VERSION,
+                "duration": 1.0,
+                "max_db": -6.0,
+                "mean_db": -18.0,
+                "lead_silence": 0.0,
+                "peak_offset": 0.0,
+                "single_hit_dur": None,
+            }
 
         samples = array.array("h")
         samples.frombytes(raw[:n_bytes])
@@ -327,14 +440,21 @@ def _probe_single_sfx_pcm(path: Path) -> dict[str, Any]:
         n_samples = len(samples)
         dur = round(n_samples / sr, 3)
         if dur > MAX_SINGLE_SFX_SECONDS:
-            return {"duration": dur, "max_db": 0.0, "mean_db": -14.0, "lead_silence": 0.0, "peak_offset": 0.0}
+            return {
+                "probe_ver": SFX_PROBE_VERSION,
+                "duration": dur,
+                "max_db": 0.0,
+                "mean_db": -14.0,
+                "lead_silence": 0.0,
+                "peak_offset": 0.0,
+                "single_hit_dur": None,
+            }
 
         n_wins = max(1, n_samples // win)
+        win_peaks: list[int] = []
         win_rms_sq: list[float] = []
         overall_peak = 1
         total_sq = 0.0
-        lead_win: int | None = None
-        thresh_amp = 184  # -45 dBFS
 
         for w in range(n_wins):
             base = w * win
@@ -349,18 +469,43 @@ def _probe_single_sfx_pcm(path: Path) -> dict[str, Any]:
             if w_peak > overall_peak:
                 overall_peak = w_peak
             total_sq += w_sq
+            win_peaks.append(w_peak)
             win_rms_sq.append(w_sq / len(chunk))
-            if lead_win is None and w_peak > thresh_amp:
-                lead_win = w
 
-        start_w = lead_win if lead_win is not None else 0
+        # Relative onset threshold: -28 dB below file peak (floored at -42 dBFS = 260) so room hiss doesn't delay hits
+        onset_thresh = max(260, int(overall_peak * (10.0 ** (-28.0 / 20.0))))
+        lead_win = next((i for i, pk in enumerate(win_peaks) if pk >= onset_thresh), 0)
+        start_w = max(0, lead_win - 1)  # Keep 20ms natural pre-attack breath
         lead_sil = round(start_w * 0.020, 3)
         if lead_sil >= dur - 0.05:
             lead_sil = 0.0
             start_w = 0
 
-        # Find 60ms (3-window) smoothed perceptual climax peak within first 5.0s of active sound
-        end_w = min(n_wins, start_w + 250)
+        # Detect multi-variation SFX pack files (Hit #1 -> >=80ms quiet valley -> Hit #2)
+        single_hit_dur: float | None = None
+        hit_high_thresh = max(520, int(overall_peak * (10.0 ** (-8.5 / 20.0))))
+        valley_thresh = min(int(32768 * (10.0 ** (-24.0 / 20.0))), int(overall_peak * (10.0 ** (-17.0 / 20.0))))
+        first_loud_w = next((w for w in range(start_w, n_wins) if win_peaks[w] >= hit_high_thresh), None)
+        valley_end_w: int | None = None
+        if first_loud_w is not None and dur >= 0.85:
+            w = first_loud_w + 3
+            while w < n_wins - 4:
+                if all(win_peaks[w + k] <= valley_thresh for k in range(4)):  # >=80ms silent/quiet gap
+                    second_hit_w = next(
+                        (j for j in range(w + 4, n_wins) if win_peaks[j] >= hit_high_thresh),
+                        None,
+                    )
+                    if second_hit_w is not None:
+                        valley_end_w = w + 2
+                        cand_dur = round((valley_end_w - start_w) * 0.020, 3)
+                        if cand_dur >= 0.14:
+                            single_hit_dur = cand_dur
+                    break
+                w += 1
+
+        # Find 60ms (3-window) smoothed perceptual climax peak within active first hit (up to 5.0s)
+        search_limit = valley_end_w if valley_end_w is not None else min(n_wins, start_w + 250)
+        end_w = max(start_w + 1, min(n_wins, search_limit))
         best_w = start_w
         best_energy = -1.0
         for w in range(start_w, end_w):
@@ -374,14 +519,24 @@ def _probe_single_sfx_pcm(path: Path) -> dict[str, Any]:
         max_db = round(20.0 * math.log10(max(1, overall_peak) / 32768.0), 2)
         mean_db = round(10.0 * math.log10(max(1.0, total_sq / n_samples) / (32768.0 * 32768.0)), 2)
         return {
+            "probe_ver": SFX_PROBE_VERSION,
             "duration": dur,
             "max_db": max_db,
             "mean_db": mean_db,
             "lead_silence": lead_sil,
             "peak_offset": peak_offset,
+            "single_hit_dur": single_hit_dur,
         }
     except Exception:
-        return {"duration": 1.5, "max_db": -6.0, "mean_db": -18.0, "lead_silence": 0.0, "peak_offset": 0.0}
+        return {
+            "probe_ver": SFX_PROBE_VERSION,
+            "duration": 1.5,
+            "max_db": -6.0,
+            "mean_db": -18.0,
+            "lead_silence": 0.0,
+            "peak_offset": 0.0,
+            "single_hit_dur": None,
+        }
 
 
 def _encode_preview_mp3(item: tuple[Path, float]) -> tuple[str, str | None]:
@@ -431,13 +586,16 @@ def _listen_batch_with_gemini(
     for attempt in range(3):
         saw_rate_limit = False
         for model, thinking_cfg in GEMINI_LISTEN_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             gen_cfg: dict[str, Any] = {"responseMimeType": "application/json", "temperature": 0.1}
             if thinking_cfg:
                 gen_cfg["thinkingConfig"] = thinking_cfg
             payload = json.dumps({"contents": [{"parts": parts}], "generationConfig": gen_cfg}).encode("utf-8")
             req = urllib.request.Request(
-                url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                method="POST",
             )
             try:
                 with urllib.request.urlopen(req, timeout=45) as resp:
@@ -534,12 +692,17 @@ def load_sfx_catalog(enable_ai_listening: bool = True) -> list[SfxProfile]:
         st = p.stat()
         sig = f"{st.st_size}:{round(st.st_mtime, 2)}"
         rec = db.get(p.name)
-        if not isinstance(rec, dict) or rec.get("sig") != sig or "peak_offset" not in rec:
+        if (
+            not isinstance(rec, dict)
+            or rec.get("sig") != sig
+            or "peak_offset" not in rec
+            or rec.get("probe_ver") != SFX_PROBE_VERSION
+        ):
             to_probe.append(p)
 
     db_dirty = False
     if to_probe:
-        logging.info("Measuring acoustic peaks & leading silence for %d sound effect(s)...", len(to_probe))
+        logging.info("Measuring acoustic peaks, true onset & single-hit bounds for %d sound effect(s)...", len(to_probe))
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             for p, metrics in zip(to_probe, pool.map(_probe_single_sfx_pcm, to_probe)):
                 st = p.stat()
@@ -586,19 +749,21 @@ def load_sfx_catalog(enable_ai_listening: bool = True) -> list[SfxProfile]:
                     ]
 
                 total_to_listen = len(encoded_pairs)
-                done_count = 0
                 for start_i in range(0, total_to_listen, AI_LISTEN_BATCH_SIZE):
                     if start_i > 0:
                         time.sleep(1.8)
                     batch = encoded_pairs[start_i : start_i + AI_LISTEN_BATCH_SIZE]
-                    heard = _listen_batch_with_gemini(gemini_keys[0], batch)
+                    heard: dict[str, dict[str, Any]] = {}
+                    for gkey in gemini_keys:
+                        heard = _listen_batch_with_gemini(gkey, batch)
+                        if heard:
+                            break
                     if not heard:
                         logging.warning("AI listening paused early; remaining files will retry next run.")
                         break
                     for fname, ai_meta in heard.items():
                         if fname in db:
                             db[fname].update(ai_meta)
-                    done_count += len(heard)
                     _save_catalog_db(db)
                     db_dirty = False
                     logging.info(
@@ -619,6 +784,8 @@ def load_sfx_catalog(enable_ai_listening: bool = True) -> list[SfxProfile]:
         dur = float(rec.get("duration", 1.5))
         if dur > MAX_SINGLE_SFX_SECONDS:
             continue
+        raw_shd = rec.get("single_hit_dur")
+        shd = float(raw_shd) if isinstance(raw_shd, (int, float)) else None
         profiles.append(
             SfxProfile(
                 path=p,
@@ -627,6 +794,7 @@ def load_sfx_catalog(enable_ai_listening: bool = True) -> list[SfxProfile]:
                 mean_db=float(rec.get("mean_db", -18.0)),
                 lead_silence=float(rec.get("lead_silence", 0.0)),
                 peak_offset=float(rec.get("peak_offset", 0.0)),
+                single_hit_dur=shd,
                 category=str(rec.get("category", "general")),
                 hit_type=str(rec.get("hit_type", "instant")),
                 usable=bool(rec.get("usable", True)),
@@ -639,41 +807,99 @@ def load_sfx_catalog(enable_ai_listening: bool = True) -> list[SfxProfile]:
 
 
 # ================= AI STORY TITLE & SOUND DESIGN DIRECTOR =================
-def _extract_story_and_timeline_digest(source: str, max_chars: int = 24000) -> str:
+def _extract_story_and_timeline_digest(source: str, max_chars: int = 42000) -> str:
+    """
+    Build a high-precision code & global-timeline digest for the AI Sound Director,
+    converting every scene-relative local timestamp (`localT = t - 6.0`, `snapLocal = 3.5`,
+    `localT >= 0.85`, `smoothstep(3.3, 5.2, localT)`) into explicit `EXACT_GLOBAL_SEC` notes.
+    """
     no_style = re.sub(r"<style\b[^>]*>.*?</style>", "", source, flags=re.IGNORECASE | re.DOTALL)
     skip_re = re.compile(
         r"^\s*ctx\.(?:moveTo|lineTo|bezierCurveTo|quadraticCurveTo|arc|arcTo|ellipse|rect|beginPath|closePath|stroke|fill|save|restore|clip|strokeStyle|fillStyle|lineWidth|shadowColor|shadowBlur|globalAlpha)\b"
         r"|^\s*\w+\.addColorStop\("
         r"|^\s*(?:lThigh|rThigh|lShin|rShin|lUpperA|rUpperA|lForeA|rForeA)\s*="
     )
-    local_offset_re = re.compile(r"\bconst\s+(\w+)\s*=\s*t\s*-\s*(\d+(?:\.\d+)?)")
+    func_decl_re = re.compile(r"^\s*function\s+(\w+)\s*\(")
+    local_offset_re = re.compile(r"\b(?:const|let|var)\s+(\w+)\s*=\s*t\s*-\s*(\d+(?:\.\d+)?)\b")
+    local_zero_re = re.compile(r"\b(?:const|let|var)\s+(\w+)\s*=\s*t\s*;")
+    local_const_re = re.compile(r"^\s*(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*(\d+(?:\.\d+)?)\s*;")
+    non_time_const_re = re.compile(
+        r"(?:x|y|w|h|r|radius|scale|alpha|speed|spd|len|width|height|size|count|step|idx|ang|rot|phase|aura|color|rgb|mix)$",
+        re.IGNORECASE,
+    )
+
     kept: list[str] = []
-    current_base = 0.0
+    current_base: float | None = None
     current_var = ""
+    scene_vars: dict[str, float] = {}
+
     for idx, line in enumerate(no_style.splitlines(), 1):
         stripped = line.strip()
         if not stripped or skip_re.match(stripped):
             continue
+
+        m_fn = func_decl_re.match(stripped)
+        if m_fn:
+            current_base = None
+            current_var = ""
+            scene_vars = {}
+
         m_off = local_offset_re.search(stripped)
+        m_zero = local_zero_re.search(stripped) if not m_off else None
         if m_off:
             current_var = m_off.group(1)
             current_base = float(m_off.group(2))
-            stripped += f"  /* GLOBAL_TIME_NOTE: global sec = {current_base} + {current_var} */"
-        elif current_var and current_base > 0:
-            # Annotate sub-offsets like `hitTime = 3.1` or `blastT = localT - 2.6` or `leapStart = 1.65`
-            m_sub = re.search(
-                rf"(?:\b(?:hitTime|leapStart|cageDropT|dropT|impactT)\s*=\s*(\d+(?:\.\d+)?)|\b\w+\s*=\s*{re.escape(current_var)}\s*-\s*(\d+(?:\.\d+)?))",
+            scene_vars = {}
+            stripped += f"  /* SCENE_START = {current_base:.2f}s; global_sec = {current_base:.2f} + {current_var} */"
+        elif m_zero:
+            current_var = m_zero.group(1)
+            current_base = 0.0
+            scene_vars = {}
+            stripped += f"  /* SCENE_START = 0.00s; global_sec = {current_var} */"
+        elif current_var and current_base is not None:
+            notes: list[str] = []
+            m_lc = local_const_re.match(stripped)
+            if m_lc:
+                vname, vval_s = m_lc.group(1), m_lc.group(2)
+                vval = float(vval_s)
+                if 0.0 < vval <= 20.0 and not non_time_const_re.search(vname):
+                    scene_vars[vname] = vval
+                    notes.append(f"{vname} -> EXACT_GLOBAL_SEC = {current_base + vval:.2f}s")
+
+            m_rel = re.search(rf"\b(\w+)\s*=\s*{re.escape(current_var)}\s*-\s*(\d+(?:\.\d+)?)\b", stripped)
+            if m_rel:
+                sub_val = float(m_rel.group(2))
+                notes.append(f"EXACT_GLOBAL_SEC = {current_base + sub_val:.2f}s")
+
+            for cmp_m in re.finditer(
+                rf"\b{re.escape(current_var)}\s*(?:>=|>|<=|<|===|==)\s*([A-Za-z_]\w*|\d+(?:\.\d+)?)\b",
+                stripped,
+            ):
+                tok = cmp_m.group(1)
+                val = scene_vars.get(tok) if not tok[0].isdigit() else float(tok)
+                if val is not None and 0.0 <= val <= 20.0:
+                    g_sec = f"{current_base + val:.2f}s"
+                    if g_sec not in " ".join(notes):
+                        notes.append(f"EXACT_GLOBAL_SEC = {g_sec}")
+
+            m_ss = re.search(
+                rf"smoothstep\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*{re.escape(current_var)}\s*\)",
                 stripped,
             )
-            if m_sub:
-                sub_val = float(m_sub.group(1) or m_sub.group(2))
-                stripped += f"  /* EXACT_GLOBAL_SEC = {current_base + sub_val:.2f}s */"
+            if m_ss:
+                s1, s2 = float(m_ss.group(1)), float(m_ss.group(2))
+                notes.append(f"EXACT_GLOBAL_RANGE = {current_base + s1:.2f}s..{current_base + s2:.2f}s")
+
+            if notes:
+                stripped += f"  /* {'; '.join(notes)} */"
+
         kept.append(f"L{idx}: {stripped}")
+
     digest = "\n".join(kept)
     if len(digest) <= max_chars:
         return digest
-    head = digest[:3500]
-    tail = digest[-(max_chars - 3550) :]
+    head = digest[:6000]
+    tail = digest[-(max_chars - 6050) :]
     return f"{head}\n...\n{tail}"
 
 
@@ -709,40 +935,43 @@ def _build_director_ai_prompt(
     min_cues = min(max_effects, 3 if duration < 22.0 else 5)
 
     return (
-        "You are an expert film sound designer for music-driven short animations.\n"
-        "TARGET BALANCE (MEDIUM): Background music is playing, and sound effects must sit at a CLEAR, BALANCED MEDIUM LEVEL — "
-        "distinctly audible and crisp at every key visual moment so the viewer clearly feels them, without drowning out the song.\n\n"
+        "You are an Academy-level film sound designer syncing sound effects to a frame-accurate HTML5 Canvas animation.\n"
+        "TARGET BALANCE (MEDIUM-CLEAR): Background music is playing, and every sound effect must match the EXACT physical "
+        "object, environment, and timestamp seen on screen — never random or mismatched sounds.\n\n"
         f"Analyze the HTML5 Canvas animation below (total duration = {duration:.2f} seconds) and return:\n"
         f"1) `video_title`: A meaningful, natural English story title containing AT LEAST {min_words} WORDS "
         f"({min_words} to {max_words} words, Title Case, plain words without punctuation or .mp4) capturing the "
         "video's core topic, emotion, or life lesson — e.g.:\n"
-        "   'True Strength Means Rising Above Every Cage That Tries To Hold You'\n"
+        "   'Letting Go Of Past Weight Allows You To Rise And Shine'\n"
         "   'True Love Always Needs Equal Effort From Both Partners Every Day'\n"
         f"   CRITICAL: `video_title` MUST have {min_words} or more separate words! No technical words (Stickman, 15s, 30s, Canvas, HTML).\n"
-        f"2) `cues`: Between {min_cues} and {max_effects} crisp, well-placed sound effects from AVAILABLE_SFX_CATALOG "
-        "covering all major visual actions across the video.\n\n"
-        "BALANCED MEDIUM SOUND DESIGN RULES:\n"
-        "- COVER KEY MOMENTS CLEANLY: Pick 4 to 5 cues for a 15s video (or 5 to 6 cues covering EVERY scene of a 30s video). "
-        "Space cues at least 1.5 seconds apart.\n"
-        "- PICK CLEAR, FITTING SOUNDS (NO LONG DRONES): Avoid 6-second continuous dark drones (like `brain damage.mp3`), "
-        "screams, or static. DO pick crisp cinematic impacts/thuds for slams/meteors, clean punchy whooshes/magic bursts for "
-        "shockwaves and soaring leaps, realistic fire crackle (`clip_sec`: 2.2 to 3.0) for fire scenes, clean UI pops for speech "
-        "bubbles, warm chimes/sparkles for hearts/reveals, and crisp typewriter typing (`clip_sec`: 2.2) for typewriter text.\n"
-        "- KEEP CLIPS FOCUSED: Cap `clip_sec` at 1.8 to 3.2 seconds for looping textures (typing, fire) so they make a clear "
-        "impression and fade out cleanly.\n"
-        "- USE EXACT GLOBAL TIMESTAMPS (`EXACT_GLOBAL_SEC` / `SCENE_START + localT`): When a scene defines `localT = t - 12.0` "
-        "and an event happens at `blastT = localT - 2.6`, `sec` MUST be `14.60` (`12.0 + 2.6`).\n"
-        f"- Every `sec` MUST satisfy 0.0 <= sec < {max(0.2, duration - 0.20):.2f}. Leading silence is already stripped.\n"
-        "- Copy `file` VERBATIM (only the filename before ` | `, including extension) from AVAILABLE_SFX_CATALOG.\n"
-        "- Set `sync_to_peak`: `true` for `whoosh` or `riser`/`swell` transitions so the peak aligns with `sec`; `false` otherwise.\n"
-        "- Set `volume` (0.55 to 0.85): MEDIUM-CLEAR levels — 0.55-0.65 for typing/fire loops, 0.65-0.75 for pops/chimes/whooshes, "
-        "and 0.78-0.85 for key impacts, shockwaves, and climax leaps.\n"
-        "- Set `pan` (-0.20 to +0.20): subtle left/right stereo placement, or 0.0 for center.\n\n"
+        f"2) `cues`: Between {min_cues} and {max_effects} frame-accurate, physically matching sound effects from AVAILABLE_SFX_CATALOG "
+        "covering the true visual action events across the entire video.\n\n"
+        "STRICT VISUAL-TO-AUDIO SYNC RULES:\n"
+        "- MATCH PHYSICAL REALITY & ENVIRONMENT: Choose sounds that literally match the material and setting on screen! "
+        "For example: underwater bubbles/waves for underwater sinking or swimming (`bubbling water`, `Underwater_Wave`, "
+        "`Water_bubbles_Whoosh`); heavy thud/dirt fall when landing on ground/seabed; metallic/chain impact or break when "
+        "chains snap (`dark impact 1 (chain)`, `chains rattle`, `dark impact 4 (metallic)`); water splash/bubble whoosh when "
+        "breaking a water surface; magical chime/shimmer when golden aura/stars/hearts glow; fire crackle ONLY when actual fire "
+        "is drawn; typing ONLY for typewriter text; NEVER put anime sword fights, gun clicks, or generic loud whooshes on calm "
+        "fade-ins or caption text!\n"
+        "- SYNC TO REAL ACTION TIMESTAMPS (`EXACT_GLOBAL_SEC`), NOT CAPTION FADES: Ignore helper functions like `drawCaption()` "
+        "or black fade-in (`0.0s–0.7s`). Anchor every cue to an exact visual action timestamp (`SCENE_START + local_event_time`, "
+        "annotated in comments as `EXACT_GLOBAL_SEC`). Distribute cues across all scenes of the animation, spaced at least 1.5s apart.\n"
+        "- NO LONG DRONES OR HARSH NOISE: Avoid 6+ second dark horror drones (`brain damage.mp3`), memes, screams, or static. "
+        "For ambient/looping textures (`bubbling water`, `fire`, `typing`), set `clip_sec` between `1.8` and `3.0` seconds.\n"
+        f"- Every `sec` MUST satisfy 0.30 <= sec < {max(0.4, duration - 0.25):.2f}. Leading silence is already trimmed.\n"
+        "- Copy `file` VERBATIM (only the exact filename before ` | `, including extension) from AVAILABLE_SFX_CATALOG.\n"
+        "- Set `sync_to_peak`: `true` ONLY when `hit_type` is `swell` (e.g. a rising bubble-whoosh or riser building up so its peak "
+        "hits right at `sec`, such as water surface breach or shockwave); set `false` for `instant` impacts/clicks/chimes and `loop` textures.\n"
+        "- Set `volume` (0.55 to 0.85): 0.55-0.65 for ambient water/typing/fire textures, 0.65-0.75 for chimes/sparkles/whooshes, "
+        "and 0.78-0.85 for key physical impacts, chain breaks, and surface splashes.\n"
+        "- Set `pan` (-0.18 to +0.18): subtle stereo placement matching character X position, or 0.0 for center.\n\n"
         "Return ONLY valid JSON:\n"
         "{\n"
         '  "video_title": "Minimum Nine Words Meaningful English Video Story Title Here Today",\n'
         '  "cues": [\n'
-        '    {"sec": 1.0, "file": "exact_name.mp3", "volume": 0.70, "clip_sec": null, "sync_to_peak": false, "pan": 0.0, "reason": "short note"}\n'
+        '    {"sec": 6.85, "file": "exact_name.wav", "volume": 0.76, "clip_sec": null, "sync_to_peak": false, "pan": -0.05, "reason": "hero lands on seabed"}\n'
         "  ]\n"
         "}\n\n"
         f"AVAILABLE_SFX_CATALOG (listened acoustic profiles):\n{catalog_text}\n\n"
@@ -794,7 +1023,7 @@ def _parse_director_ai_json(
             or lower_lookup.get(file_name.casefold())
             or lower_lookup.get(file_name_clean.casefold())
         )
-        if prof is None or prof.path in used:
+        if prof is None or not prof.usable or prof.path in used:
             continue
         try:
             sec = float(item.get("sec", -1))
@@ -808,8 +1037,8 @@ def _parse_director_ai_json(
         except (TypeError, ValueError):
             ai_vol = 0.68
 
-        # Keep clean 1.2s minimum spacing between cues so SFX stay distinct without crowding
-        if cues and abs(sec - cues[-1].cue_time) < 1.2:
+        # Keep clean 1.2s minimum spacing between ALL chosen cues so SFX stay distinct
+        if any(abs(sec - existing.cue_time) < 1.2 for existing in cues):
             continue
 
         try:
@@ -817,9 +1046,14 @@ def _parse_director_ai_json(
         except (TypeError, ValueError):
             pan = 0.0
 
-        sync_peak = bool(item.get("sync_to_peak", False)) or (
-            prof.hit_type == "swell" and prof.category in ("whoosh", "riser")
-        )
+        # Only peak-sync genuine swell/whoosh/riser clips; never pre-roll instant impacts or continuous loops by seconds
+        req_sync = bool(item.get("sync_to_peak", False))
+        if prof.hit_type == "loop":
+            sync_peak = False
+        elif prof.hit_type == "swell":
+            sync_peak = req_sync or prof.category in ("whoosh", "riser")
+        else:
+            sync_peak = req_sync and prof.category in ("whoosh", "riser") and prof.peak_offset <= 0.85
 
         clip_raw = item.get("clip_sec")
         clip_dur: float | None = None
@@ -860,19 +1094,23 @@ def _query_gemini_director(
     fallback_title: str,
     min_words: int = 9,
 ) -> tuple[str, str, list[SfxCue]] | None:
+    last_err = ""
     for attempt in range(3):
         saw_rate_limit = False
         for model, thinking_cfg in GEMINI_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             gen_cfg: dict[str, Any] = {"responseMimeType": "application/json", "temperature": 0.1}
             if thinking_cfg:
                 gen_cfg["thinkingConfig"] = thinking_cfg
             payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg}).encode("utf-8")
             req = urllib.request.Request(
-                url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=40) as resp:
+                with urllib.request.urlopen(req, timeout=45) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
                 parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
                 text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
@@ -884,19 +1122,28 @@ def _query_gemini_director(
                 if cues:
                     return f"AI ({model} + Audio Catalog)", title, cues
             except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:160]
+                except Exception:
+                    pass
+                last_err = f"{model} HTTP {exc.code}: {err_body}"
                 if exc.code in (401, 403):
-                    logging.warning("Gemini API key rejected (HTTP %d).", exc.code)
+                    logging.warning("Gemini API key rejected on %s (HTTP %d).", model, exc.code)
                     return None
                 if exc.code == 429:
                     saw_rate_limit = True
                 continue
             except Exception as exc:
-                logging.debug("Gemini %s request failed: %s", model, type(exc).__name__)
+                last_err = f"{model} {type(exc).__name__}: {exc}"
+                logging.debug("Gemini %s request failed: %s", model, last_err)
                 continue
         if attempt < 2:
             wait_s = 10 * (attempt + 1) if saw_rate_limit else 3
             logging.info("Retrying AI Sound Director in %ds (attempt %d/3)...", wait_s, attempt + 2)
             time.sleep(wait_s)
+    if last_err:
+        logging.warning("Gemini Sound Director unavailable after retries (%s).", last_err)
     return None
 
 
@@ -921,7 +1168,7 @@ def _query_openai_compat_director(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "AnimationHarness/4.0",
+            "User-Agent": "AnimationHarness/4.2",
         },
         method="POST",
     )
@@ -932,7 +1179,7 @@ def _query_openai_compat_director(
         title, cues = _parse_director_ai_json(
             text, profiles_by_name, duration, max_effects, fallback_title, min_words=min_words
         )
-        if cues or title:
+        if cues:
             return f"AI ({provider}:{model} + Audio Catalog)", title, cues
     except Exception as exc:
         logging.debug("%s API call failed: %s", provider, type(exc).__name__)
@@ -964,37 +1211,68 @@ def _select_effects_offline_smart(
     duration: float,
     max_effects: int,
 ) -> list[SfxCue]:
+    """Scene-aware offline fallback that resolves `localT = t - base` and matches physical actions."""
     usable_cat = [p for p in catalog if p.usable] or catalog
-    rules: list[tuple[str, tuple[str, ...], tuple[str, ...], str, float, float | None, bool]] = [
-        ("speech bubble", ("drawspeechbubble", "bubble"), ("ui-pop", "pop", "notification 01", "notification 02"), "ui_pop", 0.62, None, False),
-        ("typewriter text", ("typewriter", "fulltext.slice"), ("typewriter", "keyboard typing", "tuping"), "typing", 0.45, 2.2, False),
-        ("fire flare", ("flare", "campfire", "fireintensity"), ("match lighting", "debris crackle", "crackle"), "fire", 0.68, None, False),
-        ("hearts / sparkle", ("drawheart", "hearts", "sparkle"), ("shimmer", "shine", "bell chimes", "magical"), "chime_sparkle", 0.62, None, False),
-        ("title transition", ("filltext", "fadein"), ("simple-whoosh", "whoosh slow", "swish", "mini, whoosh"), "whoosh", 0.60, None, True),
-        ("impact / break", ("impact", "smash", "crash", "explode"), ("impact", "boom"), "impact", 0.85, None, False),
+    rules: list[tuple[str, tuple[str, ...], tuple[str, ...], str | None, float, float | None, bool]] = [
+        ("chain / metallic break", ("snap", "chain", "shatter", "cage"), ("dark impact 1 (chain)", "dark impact 4 (metallic)", "chains rattle", "glass break 01"), None, 0.82, None, False),
+        ("water splash / breach", ("splash", "breach", "foam"), ("water_bubbles_whoosh", "underwater_wave", "water magic"), None, 0.78, None, True),
+        ("underwater bubbles", ("underwater", "swim_bubbles", "seabed"), ("bubbling water", "underwater_wave"), None, 0.58, 2.4, False),
+        ("ground / seabed landing", ("silt", "landing", "impact", "smash", "crash", "explode"), ("body fall on dirt", "another impact", "01 boom"), "impact", 0.78, None, False),
+        ("speech bubble", ("drawspeechbubble", "speech"), ("ui-pop", "notification 01", "notification 02"), "ui_pop", 0.64, None, False),
+        ("typewriter text", ("typewriter", "fulltext.slice"), ("typewriter", "keyboard typing", "tuping"), "typing", 0.52, 2.2, False),
+        ("fire flare", ("flare", "campfire", "fireintensity"), ("debris crackle", "burning fire", "crackle"), "fire", 0.66, 2.5, False),
+        ("golden aura / sparkle", ("goldmix", "golden_motes", "drawheart", "hearts", "sparkle", "shine"), ("01 magic wand", "anime shine", "bell chimes", "shimmer"), "chime_sparkle", 0.66, None, False),
     ]
 
+    func_blocks = re.split(r"(?=^\s*function\s+\w+\s*\()", source, flags=re.MULTILINE)
     time_hits: list[tuple[float, str]] = []
-    for match in re.finditer(
-        r"(?:\bt\s*(?:>=|>|===)\s*(\d+(?:\.\d+)?)|smoothstep\(\s*(\d+(?:\.\d+)?)\s*,|\(\s*t\s*-\s*(\d+(?:\.\d+)?)\s*\))",
-        source,
-    ):
-        sec_str = match.group(1) or match.group(2) or match.group(3)
-        if not sec_str:
+
+    for block in func_blocks:
+        fn_m = re.match(r"^\s*function\s+(\w+)\s*\(", block)
+        fn_name = fn_m.group(1).lower() if fn_m else ""
+        if any(skip_fn in fn_name for skip_fn in ("drawcaption", "drawvignette", "drawstickman", "mulberry")):
             continue
-        sec = float(sec_str)
-        if sec <= 0.05 or sec >= duration - 0.15:
-            continue
-        start = max(0, match.start() - 180)
-        end = min(len(source), match.end() + 220)
-        time_hits.append((sec, source[start:end].lower()))
+
+        m_base = re.search(r"\b(?:const|let|var)\s+(\w+)\s*=\s*t\s*-\s*(\d+(?:\.\d+)?)\b", block)
+        m_zero = re.search(r"\b(?:const|let|var)\s+(\w+)\s*=\s*t\s*;", block) if not m_base else None
+        if m_base:
+            t_var, base_sec = m_base.group(1), float(m_base.group(2))
+        elif m_zero:
+            t_var, base_sec = m_zero.group(1), 0.0
+        else:
+            t_var, base_sec = "t", 0.0
+
+        local_consts: dict[str, float] = {}
+        for cm in re.finditer(r"\b(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*(\d+(?:\.\d+)?)\s*;", block):
+            val = float(cm.group(2))
+            if 0.0 < val <= 20.0:
+                local_consts[cm.group(1)] = val
+
+        if "render" in fn_name and base_sec >= 0.0:
+            time_hits.append((max(0.6, base_sec + 0.6), block[:500].lower()))
+
+        for m in re.finditer(
+            rf"(?:\b{re.escape(t_var)}\s*(?:>=|>|===)\s*([A-Za-z_]\w*|\d+(?:\.\d+)?)|smoothstep\(\s*(\d+(?:\.\d+)?)\s*,[^)]*?,\s*{re.escape(t_var)}\s*\))",
+            block,
+        ):
+            tok = m.group(1) or m.group(2)
+            if not tok:
+                continue
+            local_val = local_consts.get(tok) if not tok[0].isdigit() else float(tok)
+            if local_val is None:
+                continue
+            g_sec = base_sec + local_val
+            if 0.35 <= g_sec < duration - 0.25:
+                s_i = max(0, m.start() - 160)
+                e_i = min(len(block), m.end() + 260)
+                time_hits.append((g_sec, block[s_i:e_i].lower()))
 
     cues: list[SfxCue] = []
     used_files: set[Path] = set()
     used_times: list[float] = []
 
     for sec, window in sorted(time_hits, key=lambda item: item[0]):
-        if any(abs(sec - prev) < 0.55 for prev in used_times):
+        if any(abs(sec - prev) < 1.4 for prev in used_times):
             continue
         for label, triggers, file_terms, cat_name, vol, default_clip, peak_sync in rules:
             if not any(tok in window for tok in triggers):
@@ -1003,10 +1281,15 @@ def _select_effects_offline_smart(
                 (
                     prof for prof in usable_cat
                     if prof.path not in used_files
-                    and (prof.category == cat_name or any(term in prof.path.stem.lower() for term in file_terms))
+                    and any(term in prof.path.stem.lower() for term in file_terms)
                 ),
                 None,
             )
+            if chosen is None and cat_name:
+                chosen = next(
+                    (prof for prof in usable_cat if prof.path not in used_files and prof.category == cat_name),
+                    None,
+                )
             if chosen is not None:
                 clip_dur = min(default_clip, duration - sec) if default_clip else None
                 cues.append(
@@ -1015,7 +1298,7 @@ def _select_effects_offline_smart(
                         cue_time=round(sec, 3),
                         ai_volume=vol,
                         clip_duration=clip_dur,
-                        sync_to_peak=peak_sync,
+                        sync_to_peak=(peak_sync and chosen.hit_type == "swell"),
                         reason=label,
                     )
                 )
@@ -1080,7 +1363,7 @@ def plan_title_and_effects(
     keys = _discover_api_keys()
     if any(keys.values()):
         profiles_by_name = {prof.path.name: prof for prof in catalog}
-        cat_sig = "\n".join(f"{p.path.name}:{p.ai_listened}:{p.usable}" for p in catalog)
+        cat_sig = "\n".join(f"{p.path.name}:{p.ai_listened}:{p.usable}:{p.lead_silence}:{p.active_duration}" for p in catalog)
         cache_sig = hashlib.sha256(
             (source + "\0" + cat_sig + f"\0{max_effects}\0{duration:.2f}\0{min_words}").encode(
                 "utf-8", errors="replace"
@@ -1181,8 +1464,37 @@ def _build_deterministic_4k_script(target_w: int, target_h: int) -> str:
         rafQueue.delete(id);
       }};
 
+      let nextTimerId = 1;
+      const timers = new Map();
+      window.setTimeout = (fn, delay = 0, ...args) => {{
+        const id = nextTimerId++;
+        timers.set(id, {{ fn, due: virtualNow + Math.max(0, Number(delay) || 0), interval: null, args }});
+        return id;
+      }};
+      window.clearTimeout = (id) => {{ timers.delete(id); }};
+      window.setInterval = (fn, delay = 0, ...args) => {{
+        const id = nextTimerId++;
+        const iv = Math.max(1, Number(delay) || 16);
+        timers.set(id, {{ fn, due: virtualNow + iv, interval: iv, args }});
+        return id;
+      }};
+      window.clearInterval = (id) => {{ timers.delete(id); }};
+
       window.__harnessStep = (deltaMs) => {{
         virtualNow += deltaMs;
+        for (const [id, t] of Array.from(timers.entries())) {{
+          if (!timers.has(id)) continue;
+          if (t.due <= virtualNow + 1e-6) {{
+            if (t.interval !== null) {{
+              t.due += t.interval;
+            }} else {{
+              timers.delete(id);
+            }}
+            try {{
+              if (typeof t.fn === 'function') t.fn(...t.args);
+            }} catch {{}}
+          }}
+        }}
         try {{
           const anims = document.getAnimations ? document.getAnimations() : [];
           for (const a of anims) a.currentTime = virtualNow;
@@ -1360,73 +1672,96 @@ def _build_deterministic_4k_script(target_w: int, target_h: int) -> str:
     }})();"""
 
 
-# ================= STUDIO-GRADE AUDIO MASTERING (PEAK-SYNC + S-CURVE + PAN) =================
+# ================= STUDIO-GRADE AUDIO MASTERING (FULL-DURATION BED + PEAK-SYNC) =================
 def build_studio_audio_filtergraph(
     duration: float,
     effects: list[SfxCue],
     settings: dict[str, Any],
     music_input_idx: int = 1,
 ) -> str:
+    """
+    Build a 100% full-duration (`0.000s .. duration`) studio audio filtergraph:
+      - Anchors BOTH music (`[m_bed]`) and SFX (`[sfx_bed]`) onto `anullsrc` 48kHz stereo PCM beds
+        spanning the exact `duration` from `t = 0.000s` to `t = duration`, preventing FFmpeg's
+        `adelay + apad=whole_dur` PTS-offset bug from shortening `[sfx_bus]` and prematurely ending
+        `sidechaincompress`.
+      - Appends a 3.5s trailing pad before `loudnorm` so `loudnorm`'s 3.0s internal lookahead buffer
+        flushes 100% of the real timeline before trimming to exact `duration`.
+    """
     fade = min(float(settings["music_fade_seconds"]), duration / 4)
+    tail_fade = min(0.55, fade, duration / 10)
     music_vol = float(settings["music_volume"])
     global_sfx_vol = float(settings["effect_volume"])
     target_lufs = max(-24.0, min(-9.0, float(settings.get("target_lufs", -14.0))))
     use_ducking = bool(settings.get("sidechain_ducking", True))
 
     filters: list[str] = [
+        f"anullsrc=r=48000:cl=stereo,atrim=0:{duration:.3f},asetpts=PTS-STARTPTS[m_bed]",
         f"[{music_input_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+        f"atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS[m_raw]",
+        f"[m_bed][m_raw]amix=inputs=2:duration=first:normalize=0,"
         f"atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS,"
-        f"apad=whole_dur={duration:.3f},atrim=start=0:duration={duration:.3f},"
         f"volume={music_vol:.3f},"
         f"afade=t=in:st=0:d={fade:.3f}:curve=qsin,"
-        f"afade=t=out:st={max(0.0, duration - fade):.3f}:d={fade:.3f}:curve=qsin[m]"
+        f"afade=t=out:st={max(0.0, duration - fade):.3f}:d={fade:.3f}:curve=qsin[m]",
     ]
 
     if not effects:
         filters.append(
-            f"[m]loudnorm=I={target_lufs:.1f}:TP=-1.0:LRA=11,"
-            f"aresample=48000,atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS[a]"
+            f"[m]apad=pad_dur=3.5,"
+            f"loudnorm=I={target_lufs:.1f}:TP=-1.0:LRA=11,"
+            f"aresample=48000,atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=out:st={max(0.0, duration - tail_fade):.3f}:d={tail_fade:.3f}:curve=qsin[a]"
         )
         return ";".join(filters)
 
+    filters.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{duration:.3f},asetpts=PTS-STARTPTS[sfx_bed]")
     sfx_labels: list[str] = []
     for index, cue in enumerate(effects):
         inp_idx = music_input_idx + 1 + index
         prof = cue.profile
         lead = max(0.0, prof.lead_silence - 0.005)
+        extra_trim = 0.0
 
-        # Peak-Aligned Sync: pre-roll swell/whoosh/riser sounds so climax hits right on cue.cue_time
         pre_roll = 0.0
         if cue.sync_to_peak and prof.peak_offset >= 0.06:
-            pre_roll = min(prof.peak_offset, 2.2, cue.cue_time)
+            target_offset = min(prof.peak_offset, max(0.06, prof.active_duration - 0.08))
+            pre_roll = min(target_offset, 2.2, cue.cue_time)
+            if target_offset > pre_roll + 0.02:
+                extra_trim = min(target_offset - pre_roll, max(0.0, prof.active_duration - 0.18))
+        elif not cue.sync_to_peak and prof.hit_type == "instant" and 0.10 <= prof.peak_offset <= 0.42:
+            pre_roll = min(prof.peak_offset * 0.8, 0.22, cue.cue_time)
+
         start_time = max(0.0, cue.cue_time - pre_roll)
+        trim_start = lead + extra_trim
+        avail_in_clip = max(0.08, prof.active_duration - extra_trim)
 
         max_avail = max(0.05, duration - start_time)
-        # Cap continuous loops at 3.4s max so textures are clearly heard without droning for 6+ seconds
-        raw_desired = min(cue.clip_duration, 3.4) if cue.clip_duration else min(prof.active_duration, 3.4)
-        active_dur = max(0.05, min(raw_desired, max_avail))
+        raw_desired = min(cue.clip_duration, 3.4) if cue.clip_duration else min(avail_in_clip, 3.4)
+        active_dur = max(0.05, min(raw_desired, avail_in_clip, max_avail))
 
         cal_linear = 10.0 ** (prof.calibration_db / 20.0)
         final_gain = round(cal_linear * cue.ai_volume * global_sfx_vol, 4)
 
         chain: list[str] = [
             "aformat=sample_rates=48000:channel_layouts=stereo",
-            f"atrim=start={lead:.3f}:duration={active_dur:.3f}",
+            f"atrim=start={trim_start:.3f}:duration={active_dur:.3f}",
             "asetpts=PTS-STARTPTS",
         ]
-        # Clean sub-bass rumble (<60 Hz) on non-impact effects while keeping full crisp high-end clarity
         if prof.category != "impact":
             chain.append("highpass=f=60")
 
-        # Crisp attack on instant hits (6ms), smooth 30ms S-Curve ease-in on swells/loops
-        ease_in = 0.030 if (prof.hit_type in ("swell", "loop") and active_dur > 0.25) else 0.006
+        ease_in = 0.030 if ((prof.hit_type in ("swell", "loop") or extra_trim > 0.02) and active_dur > 0.25) else 0.006
         chain.append(f"afade=t=in:st=0:d={ease_in:.3f}:curve=qsin")
-        is_trimmed_end = (cue.clip_duration is not None) or (active_dur < prof.active_duration - 0.05)
-        if is_trimmed_end and active_dur > 0.22:
-            fo_dur = min(0.28, active_dur / 3)
+        is_trimmed_end = (
+            (cue.clip_duration is not None)
+            or (prof.single_hit_dur is not None)
+            or (active_dur < avail_in_clip - 0.05)
+        )
+        if is_trimmed_end and active_dur > 0.20:
+            fo_dur = min(0.24, active_dur / 3)
             chain.append(f"afade=t=out:st={max(0.0, active_dur - fo_dur):.3f}:d={fo_dur:.3f}:curve=qsin")
 
-        # Subtle spatial stereo panning (-0.32 left .. +0.32 right)
         if abs(cue.pan) >= 0.03:
             g_left = min(1.15, max(0.55, 1.0 - cue.pan * 0.65))
             g_right = min(1.15, max(0.55, 1.0 + cue.pan * 0.65))
@@ -1440,16 +1775,10 @@ def build_studio_audio_filtergraph(
         filters.append(f"[{inp_idx}:a]{','.join(chain)}[e{index}]")
         sfx_labels.append(f"[e{index}]")
 
-    if len(sfx_labels) == 1:
-        filters.append(
-            f"{sfx_labels[0]}apad=whole_dur={duration:.3f},"
-            f"atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS[sfx_bus]"
-        )
-    else:
-        filters.append(
-            f"{''.join(sfx_labels)}amix=inputs={len(sfx_labels)}:duration=longest:normalize=0,"
-            f"apad=whole_dur={duration:.3f},atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS[sfx_bus]"
-        )
+    filters.append(
+        f"[sfx_bed]{''.join(sfx_labels)}amix=inputs={len(sfx_labels) + 1}:duration=first:normalize=0,"
+        f"atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS[sfx_bus]"
+    )
 
     if use_ducking:
         filters.append("[sfx_bus]asplit=2[sfx_sc][sfx_mix]")
@@ -1462,8 +1791,10 @@ def build_studio_audio_filtergraph(
 
     filters.append(
         f"{mix_pair}amix=inputs=2:duration=first:normalize=0,"
+        f"apad=pad_dur=3.5,"
         f"loudnorm=I={target_lufs:.1f}:TP=-1.0:LRA=11,"
-        f"aresample=48000,atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS[a]"
+        f"aresample=48000,atrim=start=0:duration={duration:.3f},asetpts=PTS-STARTPTS,"
+        f"afade=t=out:st={max(0.0, duration - tail_fade):.3f}:d={tail_fade:.3f}:curve=qsin[a]"
     )
     return ";".join(filters)
 
@@ -1690,7 +2021,7 @@ def process(html: Path, settings: dict[str, Any]) -> None:
         if APIKEY_DIR.is_dir()
         else []
     )
-    input_stamp = _latest_stamp([html, music, *sfx_files, *api_files])
+    input_stamp = _latest_stamp([html, music, *sfx_files, *api_files, Path(__file__)])
     html_key = str(html.resolve())
     if FAILED_INPUTS.get(html_key) == input_stamp:
         return
@@ -1708,7 +2039,7 @@ def process(html: Path, settings: dict[str, Any]) -> None:
             return
 
     try:
-        duration = animation_duration(html)
+        duration = animation_duration(html, music=music)
         source_mode, video_title, effects = plan_title_and_effects(html, duration, settings)
         target = _resolve_output_target(html, video_title, settings, manifest)
 
@@ -1731,6 +2062,8 @@ def process(html: Path, settings: dict[str, Any]) -> None:
                     extras.append(f"lead_trim={cue.profile.lead_silence:.2f}s")
                 if cue.sync_to_peak and cue.profile.peak_offset >= 0.06:
                     extras.append(f"peak_sync=-{min(cue.profile.peak_offset, 2.2, cue.cue_time):.2f}s")
+                if cue.profile.single_hit_dur is not None and cue.profile.hit_type != "loop":
+                    extras.append(f"1hit={cue.profile.active_duration:.2f}s")
                 if cue.clip_duration:
                     extras.append(f"clip={cue.clip_duration:.2f}s")
                 if abs(cue.pan) >= 0.03:

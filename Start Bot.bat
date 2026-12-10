@@ -21,8 +21,8 @@ if not exist ".venv\Scripts\python.exe" (
     if not defined BOOTSTRAP_PY (
         where winget >nul 2>nul
         if errorlevel 1 goto missing_winget
-        echo Python 3.12 is missing. Installing it with WinGet...
-        winget install --id Python.Python.3.12 --exact --scope user --accept-package-agreements --accept-source-agreements
+        echo Python 3.11 is missing. Installing it with WinGet...
+        winget install --id Python.Python.3.11 --exact --scope user --accept-package-agreements --accept-source-agreements
         if errorlevel 1 goto error
         call :refresh_path
         call :find_python
@@ -30,7 +30,7 @@ if not exist ".venv\Scripts\python.exe" (
     if defined BOOTSTRAP_PY (
         "!BOOTSTRAP_PY!" -m venv .venv
     ) else (
-        py -3 -m venv .venv
+        py -3.11 -m venv .venv
     )
 )
 if errorlevel 1 goto error
@@ -54,25 +54,25 @@ if errorlevel 1 pause
 goto end
 
 :find_python
-for %%V in (Python312 Python313 Python311 Python310) do (
+for %%V in (Python311 Python312 Python310) do (
     if not defined BOOTSTRAP_PY if exist "%LOCALAPPDATA%\Programs\Python\%%V\python.exe" (
         set "BOOTSTRAP_PY=%LOCALAPPDATA%\Programs\Python\%%V\python.exe"
     )
 )
 if not defined BOOTSTRAP_PY (
-    python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
-    if not errorlevel 1 (
-        for /f "delims=" %%P in ('python -c "import sys; print(sys.executable)"') do set "BOOTSTRAP_PY=%%P"
-    )
-)
-if not defined BOOTSTRAP_PY (
-    for %%A in (-3.12 -3.13 -3.11 -3.10 -3) do (
+    for %%A in (-3.11 -3.12 -3.10 -3) do (
         if not defined BOOTSTRAP_PY (
-            py %%A -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+            py %%A -c "import sys; raise SystemExit(0 if (3, 10) <= sys.version_info < (3, 13) else 1)" >nul 2>nul
             if not errorlevel 1 (
                 for /f "delims=" %%P in ('py %%A -c "import sys; print(sys.executable)"') do set "BOOTSTRAP_PY=%%P"
             )
         )
+    )
+)
+if not defined BOOTSTRAP_PY (
+    python -c "import sys; raise SystemExit(0 if (3, 10) <= sys.version_info < (3, 13) else 1)" >nul 2>nul
+    if not errorlevel 1 (
+        for /f "delims=" %%P in ('python -c "import sys; print(sys.executable)"') do set "BOOTSTRAP_PY=%%P"
     )
 )
 if not defined BOOTSTRAP_PY if exist "..\Custom-Harness\.venv\Scripts\python.exe" (
@@ -89,7 +89,7 @@ if exist "%LOCALAPPDATA%\Programs\h2video-h2vid\resources\app.asar.unpacked\node
 exit /b 0
 
 :missing_winget
-echo ERROR: WinGet is unavailable. Install Python 3.10+ ^(e.g. 3.12^) and FFmpeg, then run Start Bot.bat again.
+echo ERROR: WinGet is unavailable. Install Python 3.11 ^(e.g. 3.11.9^) and FFmpeg, then run Start Bot.bat again.
 pause
 exit /b 1
 
