@@ -23,7 +23,11 @@ from playwright.sync_api import sync_playwright
 
 
 ROOT = Path(__file__).resolve().parent
-LEGACY_ROOT = ROOT.parent / "Custom-Harness"
+LEGACY_ROOT = (
+    (ROOT.parent / "Custom-Harness")
+    if (ROOT.parent / "Custom-Harness").is_dir()
+    else (ROOT.parent.parent / "Custom-Harness")
+)
 if LEGACY_ROOT.is_dir():
     sys.path.insert(0, str(LEGACY_ROOT))
 else:
@@ -31,7 +35,6 @@ else:
     sys.path.insert(0, str(ROOT / "legacy_support"))
 from media_utils import (  # Reuse existing harness utilities; keep behavior consistent.
     SingleInstanceLock,
-    get_video_encoder_args,
     setup_rotating_logging,
     wait_for_file_ready,
 )
@@ -57,8 +60,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "height": 3840,
     "capture_width": 2160,
     "capture_height": 3840,
-    "jpeg_quality": 96,
+    "capture_format": "png",
+    "jpeg_quality": 100,
     "fps": 30,
+    "video_bitrate_mbps": 30,
+    "keyframe_interval_seconds": 1.0,
+    "audio_bitrate_kbps": 320,
     "auto_meaningful_name": True,
     "min_title_words": 9,
     "target_lufs": -14.0,
@@ -78,6 +85,7 @@ AI_LISTEN_BATCH_SIZE = 15
 
 FAILED_INPUTS: dict[str, float] = {}
 _AI_PLAN_CACHE: dict[str, tuple[str, str, list[SfxCue]]] = {}
+_REJECTED_GEMINI_KEYS: set[str] = set()
 
 GEMINI_LISTEN_MODELS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("gemini-flash-lite-latest", {}),
@@ -335,66 +343,70 @@ def _resolve_output_target(
 # ================= PERMANENT AI AUDIO LISTENING & ACOUSTIC CATALOG =================
 def _discover_api_keys() -> dict[str, list[str]]:
     found: dict[str, list[str]] = {"gemini": [], "xai": [], "groq": [], "openrouter": [], "openai": []}
-    if not APIKEY_DIR.is_dir():
-        return found
+    key_dirs = [APIKEY_DIR]
+    legacy_key_dir = LEGACY_ROOT / "apikey"
+    if legacy_key_dir.is_dir() and legacy_key_dir.resolve() != APIKEY_DIR.resolve():
+        key_dirs.append(legacy_key_dir)
 
     claimed: set[str] = set()
-    for file_path in sorted(APIKEY_DIR.iterdir(), key=lambda p: p.name.lower()):
-        if not file_path.is_file() or file_path.name.startswith("."):
+    for key_dir in key_dirs:
+        if not key_dir.is_dir():
             continue
-        try:
-            raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            continue
+        for file_path in sorted(key_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not file_path.is_file() or file_path.name.startswith("."):
+                continue
+            try:
+                raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                continue
 
-        active_lines = [
-            ln.strip()
-            for ln in raw_text.splitlines()
-            if ln.strip() and not ln.strip().startswith("#")
-        ]
-        text = "\n".join(active_lines)
-        if not text:
-            continue
+            active_lines = [
+                ln.strip()
+                for ln in raw_text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            text = "\n".join(active_lines)
+            if not text:
+                continue
 
-        for key in re.findall(r"AIza[0-9A-Za-z_-]{25,}", text):
-            if key not in found["gemini"]:
-                found["gemini"].append(key)
-            claimed.add(key)
-        for key in re.findall(r"AQ\.[0-9A-Za-z._-]{25,}", text):
-            if key not in found["gemini"]:
-                found["gemini"].append(key)
-            claimed.add(key)
-        for key in re.findall(r"xai-[0-9A-Za-z_-]{20,}", text):
-            if key not in found["xai"]:
-                found["xai"].append(key)
-            claimed.add(key)
-        for key in re.findall(r"gsk_[0-9A-Za-z_-]{20,}", text):
-            if key not in found["groq"]:
-                found["groq"].append(key)
-            claimed.add(key)
-        for key in re.findall(r"sk-or-[0-9A-Za-z_-]{20,}", text):
-            if key not in found["openrouter"]:
-                found["openrouter"].append(key)
-            claimed.add(key)
-        for key in re.findall(r"sk-(?!or-|ant-)[0-9A-Za-z_-]{20,}", text):
-            if key not in found["openai"]:
-                found["openai"].append(key)
-            claimed.add(key)
+            for key in re.findall(r"AIza[0-9A-Za-z_-]{25,}", text):
+                if key not in found["gemini"] and key not in _REJECTED_GEMINI_KEYS:
+                    found["gemini"].append(key)
+                claimed.add(key)
+            for key in re.findall(r"AQ\.[0-9A-Za-z._-]{25,}", text):
+                if key not in found["gemini"] and key not in _REJECTED_GEMINI_KEYS:
+                    found["gemini"].append(key)
+                claimed.add(key)
+            for key in re.findall(r"xai-[0-9A-Za-z_-]{20,}", text):
+                if key not in found["xai"]:
+                    found["xai"].append(key)
+                claimed.add(key)
+            for key in re.findall(r"gsk_[0-9A-Za-z_-]{20,}", text):
+                if key not in found["groq"]:
+                    found["groq"].append(key)
+                claimed.add(key)
+            for key in re.findall(r"sk-or-[0-9A-Za-z_-]{20,}", text):
+                if key not in found["openrouter"]:
+                    found["openrouter"].append(key)
+                claimed.add(key)
+            for key in re.findall(r"sk-(?!or-|ant-)[0-9A-Za-z_-]{20,}", text):
+                if key not in found["openai"]:
+                    found["openai"].append(key)
+                claimed.add(key)
 
-        # Fallback for any clean non-prefixed Google/Gemini key token (consistent with Custom-Harness)
-        for raw_tok in re.split(r"[,;\s]+", text):
-            tok = raw_tok.strip().strip("\"'")
-            if "=" in tok and not tok.startswith(("AIza", "AQ.")):
-                tok = tok.split("=", 1)[1].strip().strip("\"'")
-            if (
-                len(tok) >= 24
-                and tok not in claimed
-                and not tok.startswith(("sk-ant-", "http://", "https://"))
-                and re.fullmatch(r"[0-9A-Za-z._-]+", tok)
-            ):
-                if tok not in found["gemini"]:
-                    found["gemini"].append(tok)
-                claimed.add(tok)
+            for raw_tok in re.split(r"[,;\s]+", text):
+                tok = raw_tok.strip().strip("\"'")
+                if "=" in tok and not tok.startswith(("AIza", "AQ.")):
+                    tok = tok.split("=", 1)[1].strip().strip("\"'")
+                if (
+                    len(tok) >= 24
+                    and tok not in claimed
+                    and not tok.startswith(("sk-ant-", "http://", "https://"))
+                    and re.fullmatch(r"[0-9A-Za-z._-]+", tok)
+                ):
+                    if tok not in found["gemini"] and tok not in _REJECTED_GEMINI_KEYS:
+                        found["gemini"].append(tok)
+                    claimed.add(tok)
 
     return found
 
@@ -472,16 +484,14 @@ def _probe_single_sfx_pcm(path: Path) -> dict[str, Any]:
             win_peaks.append(w_peak)
             win_rms_sq.append(w_sq / len(chunk))
 
-        # Relative onset threshold: -28 dB below file peak (floored at -42 dBFS = 260) so room hiss doesn't delay hits
         onset_thresh = max(260, int(overall_peak * (10.0 ** (-28.0 / 20.0))))
         lead_win = next((i for i, pk in enumerate(win_peaks) if pk >= onset_thresh), 0)
-        start_w = max(0, lead_win - 1)  # Keep 20ms natural pre-attack breath
+        start_w = max(0, lead_win - 1)
         lead_sil = round(start_w * 0.020, 3)
         if lead_sil >= dur - 0.05:
             lead_sil = 0.0
             start_w = 0
 
-        # Detect multi-variation SFX pack files (Hit #1 -> >=80ms quiet valley -> Hit #2)
         single_hit_dur: float | None = None
         hit_high_thresh = max(520, int(overall_peak * (10.0 ** (-8.5 / 20.0))))
         valley_thresh = min(int(32768 * (10.0 ** (-24.0 / 20.0))), int(overall_peak * (10.0 ** (-17.0 / 20.0))))
@@ -490,7 +500,7 @@ def _probe_single_sfx_pcm(path: Path) -> dict[str, Any]:
         if first_loud_w is not None and dur >= 0.85:
             w = first_loud_w + 3
             while w < n_wins - 4:
-                if all(win_peaks[w + k] <= valley_thresh for k in range(4)):  # >=80ms silent/quiet gap
+                if all(win_peaks[w + k] <= valley_thresh for k in range(4)):
                     second_hit_w = next(
                         (j for j in range(w + 4, n_wins) if win_peaks[j] >= hit_high_thresh),
                         None,
@@ -503,7 +513,6 @@ def _probe_single_sfx_pcm(path: Path) -> dict[str, Any]:
                     break
                 w += 1
 
-        # Find 60ms (3-window) smoothed perceptual climax peak within active first hit (up to 5.0s)
         search_limit = valley_end_w if valley_end_w is not None else min(n_wins, start_w + 250)
         end_w = max(start_w + 1, min(n_wins, search_limit))
         best_w = start_w
@@ -642,6 +651,7 @@ def _listen_batch_with_gemini(
                     return out
             except urllib.error.HTTPError as exc:
                 if exc.code in (401, 403):
+                    _REJECTED_GEMINI_KEYS.add(api_key)
                     return {}
                 if exc.code == 429:
                     saw_rate_limit = True
@@ -725,7 +735,6 @@ def load_sfx_catalog(enable_ai_listening: bool = True) -> list[SfxProfile]:
         db_dirty = True
         _save_catalog_db(db)
 
-    # AI Multimodal Audio Listening for any short SFX not yet listened to
     if enable_ai_listening:
         gemini_keys = _discover_api_keys().get("gemini", [])
         if gemini_keys:
@@ -754,7 +763,9 @@ def load_sfx_catalog(enable_ai_listening: bool = True) -> list[SfxProfile]:
                         time.sleep(1.8)
                     batch = encoded_pairs[start_i : start_i + AI_LISTEN_BATCH_SIZE]
                     heard: dict[str, dict[str, Any]] = {}
-                    for gkey in gemini_keys:
+                    for gkey in list(gemini_keys):
+                        if gkey in _REJECTED_GEMINI_KEYS:
+                            continue
                         heard = _listen_batch_with_gemini(gkey, batch)
                         if heard:
                             break
@@ -1037,7 +1048,6 @@ def _parse_director_ai_json(
         except (TypeError, ValueError):
             ai_vol = 0.68
 
-        # Keep clean 1.2s minimum spacing between ALL chosen cues so SFX stay distinct
         if any(abs(sec - existing.cue_time) < 1.2 for existing in cues):
             continue
 
@@ -1046,7 +1056,6 @@ def _parse_director_ai_json(
         except (TypeError, ValueError):
             pan = 0.0
 
-        # Only peak-sync genuine swell/whoosh/riser clips; never pre-roll instant impacts or continuous loops by seconds
         req_sync = bool(item.get("sync_to_peak", False))
         if prof.hit_type == "loop":
             sync_peak = False
@@ -1094,6 +1103,7 @@ def _query_gemini_director(
     fallback_title: str,
     min_words: int = 9,
 ) -> tuple[str, str, list[SfxCue]] | None:
+    masked = f"{api_key[:6]}...{api_key[-4:]}" if len(api_key) > 12 else "***"
     last_err = ""
     for attempt in range(3):
         saw_rate_limit = False
@@ -1124,12 +1134,20 @@ def _query_gemini_director(
             except urllib.error.HTTPError as exc:
                 err_body = ""
                 try:
-                    err_body = exc.read().decode("utf-8", errors="replace")[:160]
+                    err_json = json.loads(exc.read().decode("utf-8", errors="replace"))
+                    err_body = str(err_json.get("error", {}).get("message", ""))[:180]
                 except Exception:
-                    pass
+                    err_body = ""
                 last_err = f"{model} HTTP {exc.code}: {err_body}"
                 if exc.code in (401, 403):
-                    logging.warning("Gemini API key rejected on %s (HTTP %d).", model, exc.code)
+                    _REJECTED_GEMINI_KEYS.add(api_key)
+                    logging.warning(
+                        "Gemini API key (%s) rejected on %s (HTTP %d)%s",
+                        masked,
+                        model,
+                        exc.code,
+                        f": {err_body}" if err_body else ".",
+                    )
                     return None
                 if exc.code == 429:
                     saw_rate_limit = True
@@ -1168,7 +1186,7 @@ def _query_openai_compat_director(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "AnimationHarness/4.2",
+            "User-Agent": "AnimationHarness/4.3",
         },
         method="POST",
     )
@@ -1679,15 +1697,6 @@ def build_studio_audio_filtergraph(
     settings: dict[str, Any],
     music_input_idx: int = 1,
 ) -> str:
-    """
-    Build a 100% full-duration (`0.000s .. duration`) studio audio filtergraph:
-      - Anchors BOTH music (`[m_bed]`) and SFX (`[sfx_bed]`) onto `anullsrc` 48kHz stereo PCM beds
-        spanning the exact `duration` from `t = 0.000s` to `t = duration`, preventing FFmpeg's
-        `adelay + apad=whole_dur` PTS-offset bug from shortening `[sfx_bus]` and prematurely ending
-        `sidechaincompress`.
-      - Appends a 3.5s trailing pad before `loudnorm` so `loudnorm`'s 3.0s internal lookahead buffer
-        flushes 100% of the real timeline before trimming to exact `duration`.
-    """
     fade = min(float(settings["music_fade_seconds"]), duration / 4)
     tail_fade = min(0.55, fade, duration / 10)
     music_vol = float(settings["music_volume"])
@@ -1799,6 +1808,71 @@ def build_studio_audio_filtergraph(
     return ";".join(filters)
 
 
+# ================= BROADCAST / SOCIAL-PROOF TRUE-4K MASTER VIDEO ENCODING =================
+def _build_master_4k_video_args(settings: dict[str, Any]) -> tuple[str, str, list[str]]:
+    """
+    Return (pipe_vcodec, vf_chain, libx264_master_args) engineered for YouTube 4K & Facebook HD/4K:
+      - Lossless RGB24 `png` pipe capture (zero JPEG 8x8 mosquito blocks around text & neon glows).
+      - High-bitrate `libx264` High@L5.2 VBR (~30 Mbps -> ~110 MB per 30s) instead of low-bitrate GPU CQP.
+      - Dark-scene Adaptive Quantization (`aq-mode=3:aq-strength=1.20`) + perceptual micro-dither
+        (`noise=c0s=2:c1s=1:c2s=1:allf=t+u`) so dark radial glows never band and Facebook/YouTube
+        server transcoders preserve full bit allocation instead of crushing dark gradients into dots.
+      - Strict 1-second GOP (`-g 30 -keyint_min 30`) matching Facebook & YouTube chunk-transcode specs.
+    """
+    fps = max(1, int(settings["fps"]))
+    out_w = int(settings["width"])
+    out_h = int(settings["height"])
+    cap_fmt = str(settings.get("capture_format", "png")).strip().lower()
+    use_png = cap_fmt != "jpeg"
+    pipe_vcodec = "png" if use_png else "mjpeg"
+
+    target_mbps = max(12.0, min(80.0, float(settings.get("video_bitrate_mbps", 30.0))))
+    min_mbps = round(target_mbps * 0.80, 1)
+    max_mbps = round(target_mbps * 1.28, 1)
+    buf_mbps = round(target_mbps * 1.90, 1)
+
+    kf_sec = max(0.5, min(4.0, float(settings.get("keyframe_interval_seconds", 1.0))))
+    gop = max(15, round(fps * kf_sec))
+
+    if use_png:
+        scale_part = (
+            f"scale={out_w}:{out_h}:flags=lanczos+accurate_rnd+full_chroma_int:"
+            "out_color_matrix=bt709:out_range=tv"
+        )
+    else:
+        scale_part = (
+            f"scale={out_w}:{out_h}:flags=lanczos+accurate_rnd+full_chroma_int:"
+            "in_color_matrix=bt601:out_color_matrix=bt709:out_range=tv"
+        )
+
+    vf = f"{scale_part},noise=c0s=2:c1s=1:c2s=1:allf=t+u,format=yuv420p"
+
+    x264_params = (
+        f"aq-mode=3:aq-strength=1.20:psy-rd=1.05,0.15:deblock=-1,-1:"
+        f"keyint={gop}:min-keyint={gop}:scenecut=40:nal-hrd=vbr:force-cfr=1"
+    )
+    encoder_args = [
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-b:v", f"{target_mbps:g}M",
+        "-minrate", f"{min_mbps:g}M",
+        "-maxrate", f"{max_mbps:g}M",
+        "-bufsize", f"{buf_mbps:g}M",
+        "-x264-params", x264_params,
+        "-profile:v", "high",
+        "-level:v", "5.2",
+        "-g", str(gop),
+        "-keyint_min", str(gop),
+        "-bf", "2",
+        "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-colorspace", "bt709",
+        "-color_range", "tv",
+    ]
+    return pipe_vcodec, vf, encoder_args
+
+
 def _build_ffmpeg_pipe_command(
     music: Path,
     temp_target: Path,
@@ -1808,12 +1882,12 @@ def _build_ffmpeg_pipe_command(
     video_title: str,
 ) -> list[str]:
     fps = int(settings["fps"])
-    out_w = int(settings["width"])
-    out_h = int(settings["height"])
+    audio_kbps = max(192, min(320, int(settings.get("audio_bitrate_kbps", 320))))
+    pipe_vcodec, vf, encoder_args = _build_master_4k_video_args(settings)
 
     inputs = [
         "-f", "image2pipe",
-        "-vcodec", "mjpeg",
+        "-vcodec", pipe_vcodec,
         "-framerate", str(fps),
         "-i", "-",
         "-i", str(music),
@@ -1822,8 +1896,6 @@ def _build_ffmpeg_pipe_command(
         inputs += ["-i", str(cue.profile.path)]
 
     filter_complex = build_studio_audio_filtergraph(duration, effects, settings, music_input_idx=1)
-    _, encoder_args = get_video_encoder_args("auto", 18, "medium")
-    vf = f"scale={out_w}:{out_h}:flags=lanczos:in_color_matrix=bt601:out_color_matrix=bt709:out_range=tv"
 
     return [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
@@ -1837,7 +1909,7 @@ def _build_ffmpeg_pipe_command(
         *encoder_args,
         "-ar", "48000",
         "-c:a", "aac",
-        "-b:a", "256k",
+        "-b:a", f"{audio_kbps}k",
         "-metadata", f"title={video_title}",
         "-movflags", "+faststart",
         str(temp_target),
@@ -1858,7 +1930,10 @@ def render_and_export(
     out_w = int(settings["width"])
     out_h = int(settings["height"])
     fps = int(settings["fps"])
-    jpeg_quality = max(0.80, min(1.0, float(settings.get("jpeg_quality", 96)) / 100.0))
+    cap_fmt = str(settings.get("capture_format", "png")).strip().lower()
+    mime_type = "image/png" if cap_fmt != "jpeg" else "image/jpeg"
+    jpeg_quality = max(0.85, min(1.0, float(settings.get("jpeg_quality", 100)) / 100.0))
+    target_mbps = float(settings.get("video_bitrate_mbps", 30.0))
     total_frames = max(1, round(duration * fps))
     substeps = 1 if fps >= 20 else max(1, math.ceil(30 / max(1, fps)))
     substep_ms = 1000.0 / (fps * substeps)
@@ -1889,8 +1964,8 @@ def render_and_export(
     try:
         with sync_playwright() as p:
             logging.info(
-                "Starting True-4K render -> %s (canvas %dx%d -> MP4 %dx%d, %d frames @ %dfps)",
-                target.name, capture_w, capture_h, out_w, out_h, total_frames, fps,
+                "Starting Master True-4K render -> %s (canvas %dx%d [%s] -> MP4 %dx%d @ %.0f Mbps libx264, %d frames @ %dfps)",
+                target.name, capture_w, capture_h, mime_type, out_w, out_h, target_mbps, total_frames, fps,
             )
             browser = p.chromium.launch(
                 headless=True,
@@ -1925,7 +2000,7 @@ def render_and_export(
                 page.goto(html.resolve().as_uri(), wait_until="load", timeout=60000)
 
                 page.evaluate(
-                    """async ({totalFrames, substeps, substepMs, jpegQuality}) => {
+                    """async ({totalFrames, substeps, substepMs, mimeType, jpegQuality}) => {
                       if (document.fonts && document.fonts.ready) {
                         await document.fonts.ready;
                       }
@@ -1936,7 +2011,7 @@ def render_and_export(
                       let pendingSend = Promise.resolve();
                       const captureFrame = () => new Promise((resolve, reject) => {
                         canvas.toBlob(blob => {
-                          if (!blob) return reject(new Error('Canvas JPEG capture failed'));
+                          if (!blob) return reject(new Error('Canvas frame capture failed'));
                           blob.arrayBuffer().then(buffer => {
                             const bytes = new Uint8Array(buffer);
                             let binary = '';
@@ -1947,7 +2022,7 @@ def render_and_export(
                             pendingSend = pendingSend.then(() => window.saveHarnessFrame(b64));
                             resolve();
                           }).catch(reject);
-                        }, 'image/jpeg', jpegQuality);
+                        }, mimeType, jpegQuality);
                       });
 
                       window.__harnessStep(0);
@@ -1964,6 +2039,7 @@ def render_and_export(
                         "totalFrames": total_frames,
                         "substeps": substeps,
                         "substepMs": substep_ms,
+                        "mimeType": mime_type,
                         "jpegQuality": jpeg_quality,
                     },
                 )
@@ -1972,7 +2048,7 @@ def render_and_export(
 
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
-        rc = proc.wait(timeout=120)
+        rc = proc.wait(timeout=180)
         stderr_thread.join(timeout=5)
         if rc != 0:
             err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
@@ -2021,7 +2097,7 @@ def process(html: Path, settings: dict[str, Any]) -> None:
         if APIKEY_DIR.is_dir()
         else []
     )
-    input_stamp = _latest_stamp([html, music, *sfx_files, *api_files, Path(__file__)])
+    input_stamp = _latest_stamp([html, music, *sfx_files, *api_files, SETTINGS_PATH, Path(__file__)])
     html_key = str(html.resolve())
     if FAILED_INPUTS.get(html_key) == input_stamp:
         return
@@ -2092,7 +2168,8 @@ def process(html: Path, settings: dict[str, Any]) -> None:
         }
         _save_manifest(manifest)
         FAILED_INPUTS.pop(html_key, None)
-        logging.info("Completed True-4K Studio MP4: %s (%d bytes)", target.name, target.stat().st_size)
+        size_mb = target.stat().st_size / (1024 * 1024)
+        logging.info("Completed Master True-4K Studio MP4: %s (%.2f MB)", target.name, size_mb)
     except Exception:
         FAILED_INPUTS[html_key] = input_stamp
         logging.exception("Failed processing %s", html.name)
@@ -2104,10 +2181,9 @@ def main() -> None:
     if not lock.acquire():
         logging.error("Animation Harness is already running. Stop it first with Stop Bot.bat or Ctrl+C.")
         return
-    # Warm up / build permanent AI Audio Listening Catalog on startup so new SFX are ready immediately
     load_sfx_catalog(enable_ai_listening=True)
     logging.info("Animation Harness is watching %s", INPUT)
-    print("Animation Harness is running (True-4K + AI Audio Listening Catalog + Studio Mastering). Put HTML and MP3 in input/.")
+    print("Animation Harness is running (Master True-4K 30Mbps Lossless-PNG + AI Sound Design). Put HTML and MP3 in input/.")
     try:
         while True:
             settings = load_settings()
