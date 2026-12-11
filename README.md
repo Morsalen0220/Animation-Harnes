@@ -1,6 +1,6 @@
 # Animation Harness
 
-HTML ক্যানভাস অ্যানিমেশন ও MP3 থেকে 30 fps, 2160×3840 MP4 তৈরি করার Windows harness। পুরোনো `Custom-Harness`-এর reusable media utilities ব্যবহার করে; public clone-এর জন্য একই helper `legacy_support/`-এ রাখা আছে।
+HTML ক্যানভাস অ্যানিমেশন ও MP3 থেকে 60 fps, 2160×3840 MP4 তৈরি করার Windows harness। পুরোনো `Custom-Harness`-এর reusable media utilities ব্যবহার করে; public clone-এর জন্য একই helper `legacy_support/`-এ রাখা আছে।
 
 ## দ্রুত চালানো
 

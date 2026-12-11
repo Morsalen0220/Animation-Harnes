@@ -62,9 +62,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "capture_height": 3840,
     "capture_format": "png",
     "jpeg_quality": 100,
-    "fps": 30,
-    "video_bitrate_mbps": 30,
+    "fps": 60,
+    "video_bitrate_mbps": 38,
     "keyframe_interval_seconds": 1.0,
+    "color_grade": "cinema",
     "audio_bitrate_kbps": 320,
     "auto_meaningful_name": True,
     "min_title_words": 9,
@@ -86,6 +87,11 @@ AI_LISTEN_BATCH_SIZE = 15
 FAILED_INPUTS: dict[str, float] = {}
 _AI_PLAN_CACHE: dict[str, tuple[str, str, list[SfxCue]]] = {}
 _REJECTED_GEMINI_KEYS: set[str] = set()
+_GEMINI_KEY_CURSOR: int = 0
+
+
+def _mask_api_key(key: str) -> str:
+    return f"{key[:9]}...{key[-4:]}" if len(key) > 14 else "***"
 
 GEMINI_LISTEN_MODELS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("gemini-flash-lite-latest", {}),
@@ -759,15 +765,20 @@ def load_sfx_catalog(enable_ai_listening: bool = True) -> list[SfxProfile]:
 
                 total_to_listen = len(encoded_pairs)
                 for start_i in range(0, total_to_listen, AI_LISTEN_BATCH_SIZE):
+                    global _GEMINI_KEY_CURSOR
                     if start_i > 0:
-                        time.sleep(1.8)
+                        time.sleep(1.2)
                     batch = encoded_pairs[start_i : start_i + AI_LISTEN_BATCH_SIZE]
                     heard: dict[str, dict[str, Any]] = {}
-                    for gkey in list(gemini_keys):
-                        if gkey in _REJECTED_GEMINI_KEYS:
-                            continue
+                    active_gkeys = [k for k in gemini_keys if k not in _REJECTED_GEMINI_KEYS]
+                    if not active_gkeys:
+                        break
+                    for offset in range(len(active_gkeys)):
+                        idx = (_GEMINI_KEY_CURSOR + offset) % len(active_gkeys)
+                        gkey = active_gkeys[idx]
                         heard = _listen_batch_with_gemini(gkey, batch)
                         if heard:
+                            _GEMINI_KEY_CURSOR = idx + 1
                             break
                     if not heard:
                         logging.warning("AI listening paused early; remaining files will retry next run.")
@@ -1094,8 +1105,8 @@ def _parse_director_ai_json(
     return _sanitize_video_title(raw_title, fallback_stem=fallback_title, min_words=min_words), cues
 
 
-def _query_gemini_director(
-    api_key: str,
+def _query_gemini_director_pool(
+    gemini_keys: list[str],
     prompt: str,
     profiles_by_name: dict[str, SfxProfile],
     duration: float,
@@ -1103,65 +1114,99 @@ def _query_gemini_director(
     fallback_title: str,
     min_words: int = 9,
 ) -> tuple[str, str, list[SfxCue]] | None:
-    masked = f"{api_key[:6]}...{api_key[-4:]}" if len(api_key) > 12 else "***"
+    """
+    Query Gemini Sound Director using round-robin rotation across all newline/comma-separated keys
+    in `apikey/*.txt`. Immediately fails over to the next key on HTTP 401/403/429/503 without stalling.
+    """
+    global _GEMINI_KEY_CURSOR
     last_err = ""
-    for attempt in range(3):
-        saw_rate_limit = False
+
+    for sweep in range(2):
+        active_keys = [k for k in gemini_keys if k not in _REJECTED_GEMINI_KEYS]
+        if not active_keys:
+            return None
+
+        saw_transient = False
+        n_keys = len(active_keys)
+        start_cursor = _GEMINI_KEY_CURSOR
+
         for model, thinking_cfg in GEMINI_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            gen_cfg: dict[str, Any] = {"responseMimeType": "application/json", "temperature": 0.1}
-            if thinking_cfg:
-                gen_cfg["thinkingConfig"] = thinking_cfg
-            payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg}).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=payload,
-                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=45) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-                parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
-                if not text:
+            active_keys = [k for k in gemini_keys if k not in _REJECTED_GEMINI_KEYS]
+            if not active_keys:
+                return None
+            n_keys = len(active_keys)
+
+            for offset in range(n_keys):
+                k_idx = (start_cursor + offset) % n_keys
+                api_key = active_keys[k_idx]
+                if api_key in _REJECTED_GEMINI_KEYS:
                     continue
-                title, cues = _parse_director_ai_json(
-                    text, profiles_by_name, duration, max_effects, fallback_title, min_words=min_words
+                masked = _mask_api_key(api_key)
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                gen_cfg: dict[str, Any] = {"responseMimeType": "application/json", "temperature": 0.1}
+                if thinking_cfg:
+                    gen_cfg["thinkingConfig"] = thinking_cfg
+                payload = json.dumps(
+                    {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg}
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                    method="POST",
                 )
-                if cues:
-                    return f"AI ({model} + Audio Catalog)", title, cues
-            except urllib.error.HTTPError as exc:
-                err_body = ""
                 try:
-                    err_json = json.loads(exc.read().decode("utf-8", errors="replace"))
-                    err_body = str(err_json.get("error", {}).get("message", ""))[:180]
-                except Exception:
-                    err_body = ""
-                last_err = f"{model} HTTP {exc.code}: {err_body}"
-                if exc.code in (401, 403):
-                    _REJECTED_GEMINI_KEYS.add(api_key)
-                    logging.warning(
-                        "Gemini API key (%s) rejected on %s (HTTP %d)%s",
-                        masked,
-                        model,
-                        exc.code,
-                        f": {err_body}" if err_body else ".",
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+                    if not text:
+                        continue
+                    title, cues = _parse_director_ai_json(
+                        text, profiles_by_name, duration, max_effects, fallback_title, min_words=min_words
                     )
-                    return None
-                if exc.code == 429:
-                    saw_rate_limit = True
-                continue
-            except Exception as exc:
-                last_err = f"{model} {type(exc).__name__}: {exc}"
-                logging.debug("Gemini %s request failed: %s", model, last_err)
-                continue
-        if attempt < 2:
-            wait_s = 10 * (attempt + 1) if saw_rate_limit else 3
-            logging.info("Retrying AI Sound Director in %ds (attempt %d/3)...", wait_s, attempt + 2)
-            time.sleep(wait_s)
+                    if cues:
+                        rem = [k for k in gemini_keys if k not in _REJECTED_GEMINI_KEYS]
+                        _GEMINI_KEY_CURSOR = ((rem.index(api_key) + 1) % len(rem)) if (rem and api_key in rem) else 0
+                        return f"AI ({model} | key {masked})", title, cues
+                except urllib.error.HTTPError as exc:
+                    err_body = ""
+                    try:
+                        err_json = json.loads(exc.read().decode("utf-8", errors="replace"))
+                        err_body = str(err_json.get("error", {}).get("message", ""))[:180]
+                    except Exception:
+                        err_body = ""
+                    last_err = f"{model} [{masked}] HTTP {exc.code}: {err_body}"
+                    if exc.code in (401, 403) or (exc.code == 400 and "api key" in err_body.lower()):
+                        _REJECTED_GEMINI_KEYS.add(api_key)
+                        logging.warning(
+                            "Skipping rejected Gemini key (%s, HTTP %d)%s",
+                            masked,
+                            exc.code,
+                            f": {err_body}" if err_body else ".",
+                        )
+                        continue
+                    if exc.code in (429, 500, 502, 503, 504):
+                        saw_transient = True
+                        logging.info(
+                            "Gemini key (%s) hit HTTP %d on %s; rotating to next key...",
+                            masked,
+                            exc.code,
+                            model,
+                        )
+                        continue
+                except Exception as exc:
+                    saw_transient = True
+                    last_err = f"{model} [{masked}] {type(exc).__name__}: {exc}"
+                    logging.debug("Gemini request error (%s): %s", masked, last_err)
+                    continue
+
+        if sweep == 0 and saw_transient and any(k not in _REJECTED_GEMINI_KEYS for k in gemini_keys):
+            logging.info("All active Gemini keys busy/rate-limited; waiting 8s before retry sweep...")
+            time.sleep(8)
+
     if last_err:
-        logging.warning("Gemini Sound Director unavailable after retries (%s).", last_err)
+        logging.warning("Gemini Sound Director unavailable across all keys (%s).", last_err)
     return None
 
 
@@ -1393,9 +1438,9 @@ def plan_title_and_effects(
 
         prompt = _build_director_ai_prompt(source, duration, max_effects, catalog, min_words=min_words)
 
-        for gkey in keys["gemini"]:
-            res = _query_gemini_director(
-                gkey, prompt, profiles_by_name, duration, max_effects, fallback_title, min_words=min_words
+        if keys["gemini"]:
+            res = _query_gemini_director_pool(
+                keys["gemini"], prompt, profiles_by_name, duration, max_effects, fallback_title, min_words=min_words
             )
             if res:
                 mode, ai_title, ai_cues = res
@@ -1808,16 +1853,84 @@ def build_studio_audio_filtergraph(
     return ";".join(filters)
 
 
-# ================= BROADCAST / SOCIAL-PROOF TRUE-4K MASTER VIDEO ENCODING =================
+# ================= STUDIO 4K ANIMATION COLOR GRADING & MASTER VIDEO ENCODING =================
+def _build_animation_color_grade_vf(preset: str, scale_part: str, use_png: bool) -> str:
+    """
+    Studio 4K Animation Color Grading & Color Correction pipeline (re-engineered from Custom-Harness's
+    `_build_enhancement_filters` specifically for glowing dark-canvas 4K 60fps animations):
+      - Runs RGB tone curves, cinematic split-toning (`colorbalance`), and `vibrance` in full RGB precision
+        before BT.709 YUV conversion (zero extra colorspace round-trips when capturing lossless PNG).
+      - Anchors pure OLED black (`0/0`, `brightness=0.0`) so dark backgrounds never turn milky grey, while
+        blooming mid-glows & highlights, sharpening vector lines (`cas`), adding precomputed optical depth
+        (`vignette:eval=init`), and applying anti-banding micro-dither (`noise`) for Facebook & YouTube.
+    Presets: 'cinema' (default), 'vivid', 'neon', 'natural', 'off'.
+    """
+    mode = (preset or "cinema").strip().lower()
+    dither_tail = "format=yuv420p,noise=c0s=2:c1s=1:c2s=1:allf=t+u"
+
+    if mode == "off":
+        return f"{scale_part},{dither_tail}"
+
+    rgb_prefix = "" if use_png else "format=gbrp,"
+
+    if mode == "vivid":
+        return (
+            f"{rgb_prefix}"
+            "curves=all='0/0 0.07/0.052 0.24/0.215 0.50/0.575 0.80/0.895 1/1',"
+            "colorbalance=rs=-0.018:gs=0.004:bs=0.028:rm=0.024:gm=0.008:bm=-0.015:rh=0.018:gh=0.008:bh=-0.012,"
+            "vibrance=intensity=0.36:rbal=1.08:gbal=1.02:bbal=1.10,"
+            f"{scale_part},"
+            "eq=contrast=1.10:saturation=1.22:brightness=0.0:gamma=0.95,"
+            "cas=strength=0.52,"
+            "vignette=angle=PI/6.2:mode=forward:eval=init,"
+            f"{dither_tail}"
+        )
+
+    if mode == "neon":
+        return (
+            f"{rgb_prefix}"
+            "curves=all='0/0 0.08/0.055 0.25/0.22 0.52/0.59 0.80/0.90 1/1',"
+            "colorbalance=rs=-0.020:gs=0.006:bs=0.032:rm=0.010:gm=0.012:bm=0.016:rh=0.016:gh=0.010:bh=0.012,"
+            "vibrance=intensity=0.40:rbal=1.06:gbal=1.04:bbal=1.14,"
+            f"{scale_part},"
+            "eq=contrast=1.11:saturation=1.24:brightness=0.0:gamma=0.94,"
+            "cas=strength=0.50,"
+            "vignette=angle=PI/6.2:mode=forward:eval=init,"
+            f"{dither_tail}"
+        )
+
+    if mode == "natural":
+        return (
+            f"{rgb_prefix}"
+            "curves=all='0/0 0.22/0.21 0.50/0.53 0.78/0.81 1/1',"
+            "vibrance=intensity=0.14,"
+            f"{scale_part},"
+            "eq=contrast=1.04:saturation=1.08:brightness=0.0:gamma=0.98,"
+            "cas=strength=0.32,"
+            f"{dither_tail}"
+        )
+
+    # Default: 'cinema' — Deep Midnight-Sapphire Shadows + Luminous Golden/Cyan Glow + Crisp 4K CAS Clarity
+    return (
+        f"{rgb_prefix}"
+        "curves=all='0/0 0.07/0.058 0.24/0.225 0.52/0.575 0.82/0.885 1/1',"
+        "colorbalance=rs=-0.014:gs=0.002:bs=0.022:rm=0.016:gm=0.006:bm=-0.010:rh=0.012:gh=0.006:bh=-0.008,"
+        "vibrance=intensity=0.26:rbal=1.05:gbal=1.00:bbal=1.08,"
+        f"{scale_part},"
+        "eq=contrast=1.07:saturation=1.14:brightness=0.0:gamma=0.96,"
+        "cas=strength=0.45,"
+        "vignette=angle=PI/6.5:mode=forward:eval=init,"
+        f"{dither_tail}"
+    )
+
+
 def _build_master_4k_video_args(settings: dict[str, Any]) -> tuple[str, str, list[str]]:
     """
-    Return (pipe_vcodec, vf_chain, libx264_master_args) engineered for YouTube 4K & Facebook HD/4K:
-      - Lossless RGB24 `png` pipe capture (zero JPEG 8x8 mosquito blocks around text & neon glows).
-      - High-bitrate `libx264` High@L5.2 VBR (~30 Mbps -> ~110 MB per 30s) instead of low-bitrate GPU CQP.
-      - Dark-scene Adaptive Quantization (`aq-mode=3:aq-strength=1.20`) + perceptual micro-dither
-        (`noise=c0s=2:c1s=1:c2s=1:allf=t+u`) so dark radial glows never band and Facebook/YouTube
-        server transcoders preserve full bit allocation instead of crushing dark gradients into dots.
-      - Strict 1-second GOP (`-g 30 -keyint_min 30`) matching Facebook & YouTube chunk-transcode specs.
+    Return (pipe_vcodec, vf_chain, libx264_master_args) engineered for YouTube 4K60 & Facebook HD/4K:
+      - Lossless RGB24 `png` pipe capture + Studio 4K Animation Color Grading (`color_grade`).
+      - High-bitrate `libx264` High@L5.2 VBR (~38 Mbps @ 60fps) instead of low-bitrate GPU CQP.
+      - Dark-scene Adaptive Quantization (`aq-mode=3:aq-strength=1.20`) + perceptual micro-dither.
+      - Strict 1-second GOP (`-g 60 -keyint_min 60`) matching Facebook & YouTube chunk-transcode specs.
     """
     fps = max(1, int(settings["fps"]))
     out_w = int(settings["width"])
@@ -1826,7 +1939,7 @@ def _build_master_4k_video_args(settings: dict[str, Any]) -> tuple[str, str, lis
     use_png = cap_fmt != "jpeg"
     pipe_vcodec = "png" if use_png else "mjpeg"
 
-    target_mbps = max(12.0, min(80.0, float(settings.get("video_bitrate_mbps", 30.0))))
+    target_mbps = max(12.0, min(80.0, float(settings.get("video_bitrate_mbps", 38.0))))
     min_mbps = round(target_mbps * 0.80, 1)
     max_mbps = round(target_mbps * 1.28, 1)
     buf_mbps = round(target_mbps * 1.90, 1)
@@ -1845,7 +1958,8 @@ def _build_master_4k_video_args(settings: dict[str, Any]) -> tuple[str, str, lis
             "in_color_matrix=bt601:out_color_matrix=bt709:out_range=tv"
         )
 
-    vf = f"{scale_part},noise=c0s=2:c1s=1:c2s=1:allf=t+u,format=yuv420p"
+    grade_preset = str(settings.get("color_grade") or settings.get("video_enhance") or "cinema")
+    vf = _build_animation_color_grade_vf(grade_preset, scale_part, use_png=use_png)
 
     x264_params = (
         f"aq-mode=3:aq-strength=1.20:psy-rd=1.05,0.15:deblock=-1,-1:"
@@ -1924,7 +2038,7 @@ def render_and_export(
     effects: list[SfxCue],
     settings: dict[str, Any],
     video_title: str,
-) -> None:
+) -> Path:
     capture_w = int(settings.get("capture_width", settings["width"]))
     capture_h = int(settings.get("capture_height", settings["height"]))
     out_w = int(settings["width"])
@@ -1933,7 +2047,7 @@ def render_and_export(
     cap_fmt = str(settings.get("capture_format", "png")).strip().lower()
     mime_type = "image/png" if cap_fmt != "jpeg" else "image/jpeg"
     jpeg_quality = max(0.85, min(1.0, float(settings.get("jpeg_quality", 100)) / 100.0))
-    target_mbps = float(settings.get("video_bitrate_mbps", 30.0))
+    target_mbps = float(settings.get("video_bitrate_mbps", 38.0))
     total_frames = max(1, round(duration * fps))
     substeps = 1 if fps >= 20 else max(1, math.ceil(30 / max(1, fps)))
     substep_ms = 1000.0 / (fps * substeps)
@@ -1958,14 +2072,16 @@ def render_and_export(
     stderr_thread.start()
 
     frames_written = 0
-    report_step = max(1, total_frames // 4)
+    report_step = max(1, total_frames // 10)
     t_start = time.perf_counter()
+    final_target = target
 
     try:
         with sync_playwright() as p:
+            grade_preset = str(settings.get("color_grade") or settings.get("video_enhance") or "cinema")
             logging.info(
-                "Starting Master True-4K render -> %s (canvas %dx%d [%s] -> MP4 %dx%d @ %.0f Mbps libx264, %d frames @ %dfps)",
-                target.name, capture_w, capture_h, mime_type, out_w, out_h, target_mbps, total_frames, fps,
+                "Starting Master True-4K render -> %s (canvas %dx%d [%s, grade=%s] -> MP4 %dx%d @ %.0f Mbps libx264, %d frames @ %dfps)",
+                target.name, capture_w, capture_h, mime_type, grade_preset, out_w, out_h, target_mbps, total_frames, fps,
             )
             browser = p.chromium.launch(
                 headless=True,
@@ -1990,9 +2106,10 @@ def render_and_export(
                     if frames_written % report_step == 0 or frames_written == total_frames:
                         pct = round(frames_written * 100 / total_frames)
                         elapsed = time.perf_counter() - t_start
+                        eta = max(0.0, (elapsed / max(1, frames_written)) * (total_frames - frames_written))
                         logging.info(
-                            "Progress %s: %d/%d frames (%d%%, %.1fs elapsed)",
-                            target.name, frames_written, total_frames, pct, elapsed,
+                            "Progress %s: %d/%d frames (%d%%, %.1fs elapsed, ETA ~%.0fs)",
+                            target.name, frames_written, total_frames, pct, elapsed, eta,
                         )
 
                 page.expose_binding("saveHarnessFrame", write_frame)
@@ -2048,14 +2165,37 @@ def render_and_export(
 
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
-        rc = proc.wait(timeout=180)
+        rc = proc.wait(timeout=300)
         stderr_thread.join(timeout=5)
         if rc != 0:
             err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"FFmpeg exited with code {rc}: {err_msg[-2000:]}")
         if not temp_target.exists() or temp_target.stat().st_size == 0:
             raise RuntimeError(f"FFmpeg produced an empty output for {target.name}")
-        temp_target.replace(target)
+
+        placed = False
+        for _ in range(3):
+            try:
+                temp_target.replace(final_target)
+                placed = True
+                break
+            except PermissionError:
+                time.sleep(0.6)
+        if not placed:
+            alt_idx = 2
+            while True:
+                alt_candidate = OUTPUT / f"{target.stem} ({alt_idx}).mp4"
+                if not alt_candidate.exists():
+                    temp_target.replace(alt_candidate)
+                    final_target = alt_candidate
+                    logging.warning(
+                        "Target '%s' was open/locked in another program; saved completed render as '%s'.",
+                        target.name,
+                        final_target.name,
+                    )
+                    break
+                alt_idx += 1
+        return final_target
     finally:
         if proc.stdin is not None and not proc.stdin.closed:
             try:
@@ -2083,6 +2223,25 @@ def _latest_stamp(paths: list[Path]) -> float:
     return round(max(stamps), 3)
 
 
+def _compute_pair_content_hash(html: Path, music: Path) -> str:
+    """
+    Compute a deterministic SHA-256 fingerprint of the actual HTML source + audio bytes.
+    Prevents rendering the same video twice even when copied/renamed in `input/` or when
+    unrelated project files change, while keeping original files untouched in `input/`.
+    """
+    h = hashlib.sha256()
+    html_norm = html.read_bytes().replace(b"\r\n", b"\n").strip()
+    h.update(html_norm)
+    h.update(b"\0")
+    with music.open("rb") as mf:
+        while True:
+            chunk = mf.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def process(html: Path, settings: dict[str, Any]) -> None:
     music = matching_music(html)
     if music is None:
@@ -2091,27 +2250,73 @@ def process(html: Path, settings: dict[str, Any]) -> None:
     if not wait_for_file_ready(html) or not wait_for_file_ready(music):
         return
 
-    sfx_files = [p for p in SFX.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
-    api_files = (
-        [p for p in APIKEY_DIR.iterdir() if p.is_file() and not p.name.startswith(".")]
-        if APIKEY_DIR.is_dir()
-        else []
-    )
-    input_stamp = _latest_stamp([html, music, *sfx_files, *api_files, SETTINGS_PATH, Path(__file__)])
+    content_hash = _compute_pair_content_hash(html, music)
+    pair_stamp = _latest_stamp([html, music])
     html_key = str(html.resolve())
-    if FAILED_INPUTS.get(html_key) == input_stamp:
+    if FAILED_INPUTS.get(html_key) == content_hash:
         return
 
     manifest = _load_manifest()
     prev_entry = manifest.get(html_key)
-    if isinstance(prev_entry, dict) and prev_entry.get("stamp") == input_stamp:
-        prev_out = OUTPUT / str(prev_entry.get("output_file", ""))
-        if prev_out.is_file() and prev_out.stat().st_size > 0:
+
+    # 1) Already rendered this exact file & content and output MP4 still exists -> skip silently
+    if isinstance(prev_entry, dict):
+        prev_out_name = str(prev_entry.get("output_file", ""))
+        prev_out = OUTPUT / prev_out_name if prev_out_name else None
+        if prev_out is not None and prev_out.is_file() and prev_out.stat().st_size > 0:
+            if prev_entry.get("content_hash") == content_hash:
+                return
+            if "content_hash" not in prev_entry:
+                prev_entry["content_hash"] = content_hash
+                manifest[html_key] = prev_entry
+                _save_manifest(manifest)
+                return
+
+    # 2) Identical HTML+MP3 content already rendered under ANY other filename in input/ -> skip duplicate render!
+    for other_key, entry in list(manifest.items()):
+        if other_key == html_key or not isinstance(entry, dict):
+            continue
+        out_name = str(entry.get("output_file", ""))
+        if not out_name:
+            continue
+        existing_mp4 = OUTPUT / out_name
+        if not (existing_mp4.is_file() and existing_mp4.stat().st_size > 0):
+            continue
+
+        entry_hash = entry.get("content_hash")
+        if not entry_hash:
+            other_html = Path(other_key)
+            if other_html.is_file():
+                other_music = matching_music(other_html)
+                if other_music is not None and other_music.is_file():
+                    try:
+                        entry_hash = _compute_pair_content_hash(other_html, other_music)
+                        entry["content_hash"] = entry_hash
+                        manifest[other_key] = entry
+                    except OSError:
+                        entry_hash = None
+
+        if entry_hash == content_hash:
+            manifest[html_key] = {
+                "stamp": pair_stamp,
+                "content_hash": content_hash,
+                "output_file": existing_mp4.name,
+                "title": existing_mp4.stem,
+                "input_html": html.name,
+                "duplicate_of": entry.get("input_html", other_key),
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            _save_manifest(manifest)
+            logging.info(
+                "Skipping duplicate video %s — identical animation+audio already rendered as '%s'.",
+                html.name,
+                existing_mp4.name,
+            )
             return
 
     if not bool(settings.get("auto_meaningful_name", True)):
         same_target = OUTPUT / f"{html.stem}.mp4"
-        if same_target.exists() and same_target.stat().st_size > 0 and same_target.stat().st_mtime >= input_stamp:
+        if same_target.exists() and same_target.stat().st_size > 0 and same_target.stat().st_mtime >= pair_stamp:
             return
 
     try:
@@ -2121,7 +2326,11 @@ def process(html: Path, settings: dict[str, Any]) -> None:
 
         if isinstance(prev_entry, dict) and prev_entry.get("output_file") and prev_entry["output_file"] != target.name:
             old_out = OUTPUT / str(prev_entry["output_file"])
-            if old_out.is_file():
+            still_shared = any(
+                k != html_key and isinstance(v, dict) and v.get("output_file") == prev_entry["output_file"]
+                for k, v in manifest.items()
+            )
+            if old_out.is_file() and not still_shared:
                 try:
                     old_out.unlink()
                 except OSError:
@@ -2157,21 +2366,22 @@ def process(html: Path, settings: dict[str, Any]) -> None:
         else:
             logging.info("  SFX: None selected (check sound_effects/ or cues)")
 
-        render_and_export(html, music, target, duration, effects, settings, target.stem)
+        saved_target = render_and_export(html, music, target, duration, effects, settings, target.stem)
         manifest = _load_manifest()
         manifest[html_key] = {
-            "stamp": input_stamp,
-            "output_file": target.name,
-            "title": target.stem,
+            "stamp": pair_stamp,
+            "content_hash": content_hash,
+            "output_file": saved_target.name,
+            "title": saved_target.stem,
             "input_html": html.name,
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         _save_manifest(manifest)
         FAILED_INPUTS.pop(html_key, None)
-        size_mb = target.stat().st_size / (1024 * 1024)
-        logging.info("Completed Master True-4K Studio MP4: %s (%.2f MB)", target.name, size_mb)
+        size_mb = saved_target.stat().st_size / (1024 * 1024)
+        logging.info("Completed Master True-4K Studio MP4: %s (%.2f MB)", saved_target.name, size_mb)
     except Exception:
-        FAILED_INPUTS[html_key] = input_stamp
+        FAILED_INPUTS[html_key] = content_hash
         logging.exception("Failed processing %s", html.name)
 
 
@@ -2183,7 +2393,7 @@ def main() -> None:
         return
     load_sfx_catalog(enable_ai_listening=True)
     logging.info("Animation Harness is watching %s", INPUT)
-    print("Animation Harness is running (Master True-4K 30Mbps Lossless-PNG + AI Sound Design). Put HTML and MP3 in input/.")
+    print("Animation Harness is running (Master True-4K 60fps 38Mbps Lossless-PNG + AI Sound Design). Put HTML and MP3 in input/.")
     try:
         while True:
             settings = load_settings()
